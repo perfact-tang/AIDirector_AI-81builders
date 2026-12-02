@@ -1583,6 +1583,30 @@
     "en": "The model returned an incompatible project format.",
     "ja": "モデルが返したプロジェクトの形式に対応していません。"
   },
+  "导演模型请求失败（{0}），请检查模型权限、余额与网络。": {
+    "en": "The director model request failed ({0}). Check model access, balance, and network connection.",
+    "ja": "監督モデルへのリクエストに失敗しました（{0}）。利用権限、残高、ネットワーク接続を確認してください。"
+  },
+  "导演模型返回了无法解析的流式数据，请重试。": {
+    "en": "The director model returned an invalid stream. Try again.",
+    "ja": "監督モデルのストリームを読み取れませんでした。再試行してください。"
+  },
+  "导演模型在生成途中返回错误，请重试。": {
+    "en": "The director model reported an error during generation. Try again.",
+    "ja": "生成中に監督モデルでエラーが発生しました。再試行してください。"
+  },
+  "导演模型连接在生成完成前中断，请重试。": {
+    "en": "The director model connection closed before generation finished. Try again.",
+    "ja": "生成が完了する前に監督モデルとの接続が切断されました。再試行してください。"
+  },
+  "导演模型响应超时，请重试或缩短创作内容。": {
+    "en": "The director model timed out. Try again or shorten the brief.",
+    "ja": "監督モデルの応答がタイムアウトしました。再試行するか、入力内容を短くしてください。"
+  },
+  "连接导演模型失败，请检查网络后重试。": {
+    "en": "Could not connect to the director model. Check your network connection and try again.",
+    "ja": "監督モデルに接続できませんでした。ネットワーク接続を確認して再試行してください。"
+  },
   "模型生成的数据未通过分镜校验，请调整内容重试。": {
     "en": "Generated data failed storyboard validation. Adjust the content and try again.",
     "ja": "生成データが絵コンテの検証を通過しませんでした。内容を修正して再試行してください。"

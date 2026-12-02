@@ -62,9 +62,67 @@ export async function generateProject(brief, onStage = () => {}) {
  } finally { await rm(dir,{recursive:true,force:true}); }
 }
 
-export async function requestDirector(system,prompt,{request=fetch}={}){
- if(!process.env.AIAND_API_KEY)throw new Error('后端未配置 AIAND_API_KEY。');
- const response=await request('https://api.aiand.com/v1/chat/completions',{method:'POST',headers:{Authorization:'Bearer '+process.env.AIAND_API_KEY,'Content-Type':'application/json'},body:JSON.stringify({model:MODEL,messages:[{role:'system',content:system},{role:'user',content:prompt}],max_tokens:32000,stream:false}),signal:AbortSignal.timeout(480000)});
- if(!response.ok)throw new Error(`导演模型请求失败（${response.status}），请检查模型权限、余额与网络。`);
- return response.text();
+async function readDirectorStream(body) {
+ const content = [];
+ let finishReason;
+ let buffer = '';
+ for await (const chunk of body.pipeThrough(new TextDecoderStream())) {
+  buffer += chunk;
+  const events = buffer.split(/\r?\n\r?\n/);
+  buffer = events.pop();
+  for (const event of events) {
+   const payload = event.split(/\r?\n/)
+    .filter(line => line.startsWith('data:'))
+    .map(line => line.slice(5).replace(/^ /, ''))
+    .join('\n').trim();
+   if (!payload) continue;
+   if (payload === '[DONE]') {
+    return JSON.stringify({choices:[{finish_reason:finishReason,message:{content:content.join('')}}]});
+   }
+   let data;
+   try { data = JSON.parse(payload); }
+   catch (cause) { throw new Error('导演模型返回了无法解析的流式数据，请重试。', {cause}); }
+   if (data?.error) throw new Error('导演模型在生成途中返回错误，请重试。');
+   const choice = data?.choices?.[0];
+   if (typeof choice?.delta?.content === 'string') content.push(choice.delta.content);
+   if (choice?.finish_reason) finishReason = choice.finish_reason;
+  }
+ }
+ throw new Error('导演模型连接在生成完成前中断，请重试。');
+}
+
+export async function requestDirector(system, prompt, {request = fetch} = {}) {
+ if (!process.env.AIAND_API_KEY) throw new Error('后端未配置 AIAND_API_KEY。');
+ // Leave time for up to three model calls and their validators within the worker deadline.
+ const signal = AbortSignal.timeout(540000);
+ try {
+  const response = await request('https://api.aiand.com/v1/chat/completions', {
+   method: 'POST',
+   headers: {Authorization:'Bearer '+process.env.AIAND_API_KEY, 'Content-Type':'application/json', Accept:'text/event-stream'},
+   body: JSON.stringify({
+    model: MODEL,
+    messages: [{role:'system',content:system},{role:'user',content:prompt}],
+    max_tokens: 32000,
+    reasoning_effort: 'low',
+    stream: true,
+   }),
+   signal,
+  });
+  if (!response.ok) {
+   await response.body?.cancel().catch(() => {});
+   throw new Error(`导演模型请求失败（${response.status}），请检查模型权限、余额与网络。`);
+  }
+  if (!response.body || !response.headers.get('content-type')?.toLowerCase().startsWith('text/event-stream')) {
+   await response.body?.cancel().catch(() => {});
+   throw new Error('导演模型返回了无法解析的流式数据，请重试。');
+  }
+  return await readDirectorStream(response.body);
+ } catch (cause) {
+  const code = cause.cause?.code ?? cause.code;
+  if (signal.aborted || cause.name === 'TimeoutError' || code?.endsWith('_TIMEOUT') || code === 'ETIMEDOUT') {
+   throw new Error('导演模型响应超时，请重试或缩短创作内容。', {cause});
+  }
+  if (cause instanceof TypeError) throw new Error('连接导演模型失败，请检查网络后重试。', {cause});
+  throw cause;
+ }
 }
