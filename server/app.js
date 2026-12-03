@@ -12,12 +12,32 @@ import {createCloudStore,ownerKey} from './cloud-store.js';
 import {projectsRouter,saveProject} from './projects.js';
 import {mvRouter} from './mv.js';
 import {VISUAL_STYLE_IDS} from '../src/visual-styles.js';
-export function createApp(generate=generateProject,{videos,tts,cloud=cloudEnabled(),firebase=cloud?firebaseServices():null,webConfig=cloud?publicFirebaseConfig():{},taskQueue,taskVerifier}={}){
+import {animationRouter,createAnimationTasks} from './animation-tasks.js';
+import {localAnimationStore} from './local-animation-store.js';
+import {resolveProjectAsset} from './project-media.js';
+export function createApp(generate=generateProject,{videos,tts,cloud=cloudEnabled(),firebase=cloud?firebaseServices():null,webConfig=cloud?publicFirebaseConfig():{},taskQueue,taskVerifier,animationFolder,cloudVideo,animationPollDelay}={}){
  const app=express(),jobs=new Map(),services=new Map(),instanceId=randomUUID(),activeScripts=new Map();
  const queue=cloud?(taskQueue||createTaskQueue()):null;
  const storeFor=uid=>createCloudStore(firebase.bucket,uid);
- const userServices=uid=>{if(!services.has(uid)){const store=storeFor(uid),videoService=createVideoService(undefined,path.join(tmpdir(),'director',ownerKey(uid),'videos'),{store});services.set(uid,{videoService,videos:videoRouter(videoService,{onSubmit:async job=>{await linkVideoProject(store,job);if(!['failed','canceled','submission_unknown'].includes(job.status)&&!job.url)await queue.enqueue({kind:'video',uid,id:job.id,attempt:0},30);}}),tts:ttsRouter(undefined,{store})});}return services.get(uid);};
- if(cloud)app.use('/internal',taskRouter({queue,getStore:storeFor,getVideo:uid=>userServices(uid).videoService,runScript,verifier:taskVerifier}));
+ const userServices=uid=>{
+  if(!services.has(uid)){
+   const store=storeFor(uid),videoService=cloudVideo?.(uid,store)||createVideoService(undefined,path.join(tmpdir(),'director',ownerKey(uid),'videos'),{store});
+   const resolveMedia=(id,url,type)=>resolveProjectAsset(store,id,url,type);
+   const animations=createAnimationTasks({store,video:videoService,pollDelay:animationPollDelay,resolveMedia,
+    enqueue:(job,delay)=>queue.enqueue({...job,kind:'animation',uid},delay),
+   });
+   const videoRoutes=videoRouter(videoService,{resolveAudio:(body)=>resolveMedia(body.projectId,body.audio,'audio'),onSubmit:async job=>{
+    await linkVideoProject(store,job);
+    if(!['failed','canceled','submission_unknown'].includes(job.status)&&!job.url)await queue.enqueue({kind:'video',uid,id:job.id,attempt:0},30);
+   }});
+   services.set(uid,{videoService,animations,videos:videoRoutes,tts:ttsRouter(undefined,{store})});
+  }
+  return services.get(uid);
+ };
+ const localVideo=cloud?null:videos||createVideoService();
+ const localAnimations=cloud?null:createAnimationTasks({store:localAnimationStore(animationFolder||path.resolve(localVideo.folder||'.local/videos','../animation')),video:localVideo,local:true,pollDelay:animationPollDelay});
+ if(localAnimations)app.locals.resumeAnimationTasks=()=>localAnimations.restore();
+ if(cloud)app.use('/internal',taskRouter({queue,getStore:storeFor,getVideo:uid=>userServices(uid).videoService,runScript,runAnimation:(uid,id,attempt)=>userServices(uid).animations.run(id,attempt),verifier:taskVerifier}));
  app.disable('x-powered-by');app.set('trust proxy',1);
  app.use('/api',(req,res,next)=>{if(req.method==='POST'&&!sameOrigin(req))return res.status(403).json({error:'不允许跨站请求。'});next();});
  app.get('/api/health',(_req,res)=>res.json({status:'ok',model:MODEL,cloud}));
@@ -28,8 +48,9 @@ export function createApp(generate=generateProject,{videos,tts,cloud=cloudEnable
  }
  const getStore=req=>createCloudStore(firebase.bucket,req.user.uid);
  app.use('/api/videos',express.json({limit:cloud?'24mb':'150mb'}));
+ app.use('/api/animation-tasks',express.json({limit:cloud?'24mb':'150mb'}),animationRouter(req=>cloud?userServices(req.user.uid).animations:localAnimations));
  app.use('/api/projects',express.json({limit:'24mb'}));
- app.use('/api/mv',mvRouter({getStore:cloud?getStore:null,getVideoFolder:cloud?req=>userServices(req.user.uid).videoService.folder:()=>videos?.folder}));
+ app.use('/api/mv',mvRouter({getStore:cloud?getStore:null,getVideoFolder:cloud?req=>userServices(req.user.uid).videoService.folder:()=>localVideo.folder}));
  app.use(express.json({limit:'100kb'}));
  if(cloud){
   app.use('/api/projects',projectsRouter(getStore));
@@ -37,7 +58,7 @@ export function createApp(generate=generateProject,{videos,tts,cloud=cloudEnable
    userServices(req.user.uid).tts(req,res,next);
   });
   app.use('/api/videos',(req,res,next)=>userServices(req.user.uid).videos(req,res,next));
- }else{app.use('/api',ttsRouter(tts));app.use('/api/videos',videoRouter(videos));}
+ }else{app.use('/api',ttsRouter(tts));app.use('/api/videos',videoRouter(localVideo));}
  app.post('/api/scripts',async(req,res)=>{
   const {style,pace,content}=req.body??{};
   if(!VISUAL_STYLE_IDS.includes(style)||![5,10].includes(pace)||typeof content!=='string'||!content.trim()||content.length>12000)return res.status(400).json({error:'请选择画风、节奏，并输入 1–12,000 字的内容。'});

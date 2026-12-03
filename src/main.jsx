@@ -1,6 +1,7 @@
 import {restoreJob} from './navigation-state.js';
 import {AuthProvider,AccountButton,useAuth} from './AuthProvider.jsx';
 import CloudProjects from './CloudProjects.jsx';
+import AnimationTasks from './AnimationTasks.jsx';
 import {apiJSON,cloudSave} from './cloud-projects.js';
 import {LanguageProvider,useI18n} from './LanguageProvider.jsx';
 import React, { useEffect, useState } from 'react';
@@ -18,20 +19,21 @@ function restore() { try { const d = JSON.parse(localStorage.getItem('director-d
 function App() {
  const {t,locale}=useI18n();
  const {enabled:cloudEnabled}=useAuth();
-  const [screen, setScreen] = useState(() => new URLSearchParams(location.search).has('cloud')?'loading-cloud':new URLSearchParams(location.search).has('local') ? 'loading-project' : location.pathname === '/processing' || location.pathname === '/project' || new URLSearchParams(location.search).has('job') ? 'processing' : 'brief');
-  useEffect(() => { document.title = `${t(screen === 'brief' ? '导演台' : screen === 'processing' ? 'AI 处理中' : '创建方案')} · AI DIRECTOR`; },[screen,t]);
+  const [screen, setScreen] = useState(() => location.pathname==='/tasks'?'tasks':new URLSearchParams(location.search).has('cloud')?'loading-cloud':new URLSearchParams(location.search).has('local') ? 'loading-project' : location.pathname === '/processing' || location.pathname === '/project' || new URLSearchParams(location.search).has('job') ? 'processing' : 'brief');
+  useEffect(() => { document.title = `${t(screen === 'tasks' ? '任务清单' : screen === 'brief' ? '导演台' : screen === 'processing' ? 'AI 处理中' : '创建方案')} · AI DIRECTOR`; },[screen,t]);
   const [cloudId,setCloudId]=useState(()=>new URLSearchParams(location.search).get('cloud'));
   const [localId,setLocalId]=useState(()=>new URLSearchParams(location.search).get('local'));
   const [importing,setImporting]=useState(false);
   function navigate(view,id,replace=false) {
     setLocalId(null);setCloudId(null);
-    const url = view === 'brief' ? '/' : `/${view === 'result' ? 'project' : 'processing'}${id ? '?job='+encodeURIComponent(id) : ''}`;
+    const url = view === 'tasks' ? '/tasks' : view === 'brief' ? '/' : `/${view === 'result' ? 'project' : 'processing'}${id ? '?job='+encodeURIComponent(id) : ''}`;
     history[replace?'replaceState':'pushState']({},'',url); setScreen(view); window.scrollTo(0,0);
   }
   useEffect(() => { const onPop = () => {
     const params=new URLSearchParams(location.search),id=params.get('job'),local=params.get('local'),cloud=params.get('cloud');
     setError('');
-    if(cloud){setCloudId(cloud);setScreen('loading-cloud');}
+    if(location.pathname==='/tasks'){setLocalId(null);setCloudId(null);setScreen('tasks');}
+    else if(cloud){setCloudId(cloud);setScreen('loading-cloud');}
     else if(local){setLocalId(local);setScreen('loading-project');setJob(null);}
     else if(id){setLocalId(null);setJob({id,status:'running',stage:'正在恢复任务进度'});setScreen('processing');}
     else {setLocalId(null);setScreen('brief');}
@@ -58,7 +60,7 @@ function App() {
         const res = await fetch(`/api/scripts/${job.id}`, {signal:controller.signal});
         const data = await res.json(); if (!res.ok) throw new Error(data.error);
         setJob(data);
-        if (data.status === 'completed') { setResult(data); setBusy(false); if(location.pathname !== '/' || new URLSearchParams(location.search).has('job')) navigate('result',data.id,true); }
+        if (data.status === 'completed') { setResult(data); setBusy(false); if(location.pathname==='/processing'||new URLSearchParams(location.search).get('job')===data.id) navigate('result',data.id,true); }
         else if(data.status === 'failed') { setError(data.error); setBusy(false); }
         else timer = setTimeout(poll, 2000);
       } catch(e) { if(e.name !== 'AbortError') { setError(e.message); setBusy(false); } }
@@ -76,15 +78,18 @@ function App() {
     }).catch(e=>{if(active)setError(e.message);});
     return()=>{active=false;};
   },[localId]);
-  function openCloud(project,id){setJob(null);setResult({id,project:parseProjectFile(project)});setLocalId(null);setCloudId(id);setScreen('result');history.pushState({},'',`/project?cloud=${encodeURIComponent(id)}`);}
-  useEffect(()=>{if(!cloudId||!cloudEnabled||screen!=='loading-cloud')return;let active=true;apiJSON('/api/projects/'+cloudId).then(project=>{if(active){setResult({id:cloudId,project:parseProjectFile(project)});setScreen('result');}}).catch(e=>{if(active)setError(e.message);});return()=>{active=false;};},[cloudId,cloudEnabled,screen]);
+  function openCloud(id){
+    setError('');setJob(null);setResult(null);setLocalId(null);setCloudId(id);setScreen('loading-cloud');
+    history.pushState({},'',`/project?cloud=${encodeURIComponent(id)}`);window.scrollTo(0,0);
+  }
+  useEffect(()=>{if(!cloudId||!cloudEnabled||screen!=='loading-cloud')return;const controller=new AbortController();apiJSON('/api/projects/'+cloudId,{signal:controller.signal}).then(project=>{if(!controller.signal.aborted){setResult({id:cloudId,project:parseProjectFile(project)});setScreen('result');}}).catch(e=>{if(!controller.signal.aborted)setError(e.message);});return()=>controller.abort();},[cloudId,cloudEnabled,screen]);
   async function importProject(event){
     const file=event.target.files[0];event.target.value='';if(!file)return;
     setImporting(true);setError('');
     try{
       if(file.size>100*1024*1024)throw new Error('项目 JSON 超过 100 MB，请使用不内嵌大型视频的存档。');
       const project=parseProjectFile(await file.text()),id=crypto.randomUUID();
-      if(cloudEnabled){project._cloudId=id;await cloudSave(project);openCloud(project,id);return;}
+      if(cloudEnabled){project._cloudId=id;await cloudSave(project);openCloud(id);return;}
       await imageStore('project-import:'+id,project);
       setJob(null);setBusy(false);setResult(null);
       history.pushState({},'',`/project?local=${encodeURIComponent(id)}`);setScreen('loading-project');setLocalId(id);
@@ -99,8 +104,9 @@ function App() {
       const data = await res.json(); if (!res.ok) throw new Error(data.error); setJob(data); navigate('processing',data.id,true); try { sessionStorage.setItem('director-job',data.id); } catch {}
     } catch(e) { setError(e.message); setBusy(false); }
   }
-  return <div className="app"><header><a className="brand" href="/" onClick={e=>{e.preventDefault();navigate('brief');}} aria-label={t("AI Director 首页")}><span className="brand-icon"><Clapperboard size={22}/></span>AI DIRECTOR<span className="brand-tag">{t("导演台")}</span></a><div className="header-right"><span className="version">WORKSPACE / V.01</span><AccountButton/><span className="avatar">D.</span></div></header>
-    <main>{screen === 'brief' && <><div className="intro"><div><div className="eyebrow"><span/> THE DIRECTOR’S WORKSPACE</div><h1>{t("你的想象，")}<span>{t("即将开拍。")}</span><i>↗</i></h1><p>{t("设定画面与节奏，把故事的第一步交给灵感。")}</p></div><div className="slate"><Film size={17}/><span>NEW PRODUCTION</span><strong>001<span> / TAKE ONE</span></strong></div></div>
+  return <div className="app"><header><a className="brand" href="/" onClick={e=>{e.preventDefault();navigate('brief');}} aria-label={t("AI Director 首页")}><span className="brand-icon"><Clapperboard size={22}/></span>AI DIRECTOR<span className="brand-tag">{t("导演台")}</span></a><div className="header-right"><span className="version">WORKSPACE / V.01</span><a className="small-button" href="/tasks" aria-current={screen==='tasks'?'page':undefined} onClick={e=>{if(e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;e.preventDefault();if(screen!=='tasks')navigate('tasks');}}>{t("任务清单")}</a><AccountButton/><span className="avatar">D.</span></div></header>
+    <main>{screen==='tasks'&&<AnimationTasks onBack={()=>navigate('brief')}/>}
+    {screen === 'brief' && <><div className="intro"><div><div className="eyebrow"><span/> THE DIRECTOR’S WORKSPACE</div><h1>{t("你的想象，")}<span>{t("即将开拍。")}</span><i>↗</i></h1><p>{t("设定画面与节奏，把故事的第一步交给灵感。")}</p></div><div className="slate"><Film size={17}/><span>NEW PRODUCTION</span><strong>001<span> / TAKE ONE</span></strong></div></div>
     <section className="mode-section" aria-label={t("创作模式选择")}>
       <div className="mode-grid" role="tablist">
         <button type="button" role="tab" aria-selected={mode === 'story'} className={`mode-card ${mode === 'story' ? 'active' : ''}`} onClick={() => setMode('story')}>
@@ -126,7 +132,7 @@ function App() {
     {screen === 'loading-cloud' && <div className="processing-page"><p role="status">{error||t('正在读取云端项目…')}</p>{error&&<button className="small-button" onClick={()=>navigate('brief')}>{t('返回')}</button>}</div>}
     {screen === 'loading-project' && <div className="processing-page"><div className="eyebrow">OPEN SAVED PROJECT</div><h1>{t("读取项目存档")}</h1><p role="status">{t(error||'正在从本地浏览器恢复项目，不会调用生成服务。')}</p>{error&&<button className="export-button" onClick={()=>navigate('brief')}>{t("返回读取 JSON")}</button>}</div>}
     {screen === 'processing' && <ProcessingView job={job} error={t(error)} onBack={()=>navigate('brief')} onReconnect={()=>{setError('');setJob(j=>({...j,status:'running'}));setBusy(true);setPollVersion(v=>v+1);}}/>}
-    {screen === 'result' && result?.project && <div className="result-page"><div className="result-toolbar"><span className="eyebrow">{t("PRODUCTION / 创建方案")}</span><button type="button" className="export-button" onClick={()=>navigate('brief')}>{t("← 返回修改需求")}</button></div><ProjectView key={result.id} data={result.project}/>{result.prompt && <details className="prompt-preview"><summary>{t("查看创作需求")}</summary><pre>{result.prompt}</pre></details>}</div>}
+    {screen === 'result' && result?.project && <div className="result-page"><div className="result-toolbar"><span className="eyebrow">{t("PRODUCTION / 创建方案")}</span><button type="button" className="export-button" onClick={()=>navigate('brief')}>{t("← 返回修改需求")}</button></div><ProjectView key={result.id} data={result.project} projectId={result.project._cloudId||result.project._localId||result.id} onOpenTasks={()=>navigate('tasks')}/>{result.prompt && <details className="prompt-preview"><summary>{t("查看创作需求")}</summary><pre>{result.prompt}</pre></details>}</div>}
     <footer><span>AI DIRECTOR <span className="footer-slash">/</span>{t(" 从灵感到镜头")}</span><span>YOUR VISION. YOUR DIRECTION.<ArrowRight size={13}/></span></footer></main></div>;
 }
 createRoot(document.getElementById('root')).render(<LanguageProvider><AuthProvider><App/></AuthProvider></LanguageProvider>);

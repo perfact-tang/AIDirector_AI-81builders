@@ -1,10 +1,12 @@
 import {normalizeProject} from './project-contract.js';
 import {dialogue} from './speech.js';
+import {projectAssetPath} from './project-media.js';
 const object=v=>v!==null&&typeof v==='object'&&!Array.isArray(v);
 export function mediaSource(value,type){
  const url=typeof value==='string'?value:value?.dataUrl??value?.data_url??value?.url;
  if(typeof url!=='string')return '';
  if(type==='video')return /^\/api\/videos\/[-\w]{16,80}\/content$/.test(url)?url:'';
+ if(projectAssetPath(url)?.type===type)return url;
  if(type==='audio')return /^data:audio\/(mpeg|mp3|wav|x-wav);base64,[A-Za-z0-9+/=]+$/.test(url)||/^\/api\/audio\/[a-f0-9]{64}\.mp3$/.test(url)?url:'';
  return /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(url)?url:'';
 }
@@ -23,7 +25,7 @@ export function restoreVoice(data){
  const shots=shotsOf(data),saved=data.director_workspace?.voice;
  const texts=shots.map((s,i)=>typeof saved?.texts?.[i]==='string'?saved.texts[i]:dialogue(s.audio_plan?.audio_text??s.lyrics));
  const clips={};
- shots.forEach((s,i)=>{const clip=saved?.clips?.[i]??s.generated_assets?.voice_audio;const url=mediaSource(clip,'audio');if(url)clips[i]={...voiceTiming(clip),text:typeof clip.text==='string'?clip.text:texts[i].trim(),voice:typeof clip.voice==='string'?clip.voice:typeof saved?.voice==='string'?saved.voice:'zh-CN-XiaoxiaoNeural',url:mediaSource(clip.url,'audio')||undefined,dataUrl:url.startsWith('data:')?url:undefined};});
+ shots.forEach((s,i)=>{const clip=saved?.clips?.[i]??s.generated_assets?.voice_audio;const url=mediaSource(clip,'audio');if(url)clips[i]={...voiceTiming(clip),text:typeof clip.text==='string'?clip.text:texts[i].trim(),voice:typeof clip.voice==='string'?clip.voice:typeof saved?.voice==='string'?saved.voice:'zh-CN-XiaoxiaoNeural',url:mediaSource(clip.url,'audio')||(!url.startsWith('data:')?url:undefined),dataUrl:url.startsWith('data:')?url:undefined,mediaKey:typeof clip.mediaKey==='string'?clip.mediaKey:undefined,updatedAt:Number.isFinite(clip.updatedAt)?clip.updatedAt:undefined};});
  return {texts,clips,voice:typeof saved?.voice==='string'?saved.voice:'zh-CN-XiaoxiaoNeural'};
 }
 export function restoreFrameMetadata(value){
@@ -38,8 +40,8 @@ export function restoreVideo(data){
  const drafts=shots.map((s,i)=>{const d=saved?.drafts?.[i];return {prompt:typeof d?.prompt==='string'?d.prompt:s.video_prompt||'',firstPrompt:typeof d?.firstPrompt==='string'?d.firstPrompt:s.image_prompt||'',seconds:Number.isInteger(d?.seconds)?d.seconds:s.generation_plan?.duration_seconds||s.audio_plan?.duration_seconds||5,image:mediaSource(d?.image,'image'),usePreviousFrame:i>0&&(typeof d?.usePreviousFrame==='boolean'?d.usePreviousFrame:s.generation_plan?.use_previous_frame===true),previousFrame:restorePreviousFrame(d?.previousFrame??s.generated_assets?.previous_frame),useAudio:d?.useAudio===true,revision:typeof d?.revision==='string'?d.revision:'initial'};});
  const aspect=saved?.aspect||data.project.director_plan?.aspect_ratio||'16:9',jobs={};
  shots.forEach((s,i)=>{
-  const j=saved?.jobs?.[i];const url=mediaSource(j?.url??s.generated_assets?.video,'video');
-  if(object(j)||url){const source=object(j)?j:{};const safe={};for(const field of ['id','upstreamId','status','revision','aspect','audioKey','referenceKey','pipelineVersion','audioPolicy','error','pollError','downloadError','cost','currency'])if(typeof source[field]==='string')safe[field]=source[field];if(Number.isFinite(source.createdAt))safe.createdAt=source.createdAt;if(source.audioLocked===true)safe.audioLocked=true;const continuity=restoreFrameMetadata(source.continuity);if(continuity)safe.continuity=continuity;if(source.submittedRequest&&typeof source.submittedRequest==='object')safe.submittedRequest=source.submittedRequest;if(source.inputManifest&&typeof source.inputManifest==='object')safe.inputManifest=source.inputManifest;if(Number.isFinite(source.audioDuration))safe.audioDuration=source.audioDuration;if(Array.isArray(source.referenceNames))safe.referenceNames=source.referenceNames.filter(v=>typeof v==='string');const previousUrl=mediaSource(j?.previous?.url,'video');jobs[i]={...safe,id:/^[-\w]{16,80}$/.test(safe.id||'')?safe.id:undefined,url:url||undefined,previous:previousUrl?{url:previousUrl,status:'completed',audioLocked:j.previous.audioLocked===true,audioPolicy:typeof j.previous.audioPolicy==='string'?j.previous.audioPolicy:undefined,revision:typeof j.previous.revision==='string'?j.previous.revision:'previous',aspect:typeof j.previous.aspect==='string'?j.previous.aspect:aspect}:undefined,status:safe.status||(url?'completed':'failed'),revision:safe.revision??drafts[i].revision,aspect:safe.aspect??aspect,audioKey:safe.audioKey??null};}
+  const j=saved?.jobs?.[i];const url=mediaSource(j?.url??(j?.previous?.url?undefined:s.generated_assets?.video),'video');
+  if(object(j)||url){const source=object(j)?j:{};const safe={};for(const field of ['id','upstreamId','status','revision','aspect','audioKey','referenceKey','inputReferenceKey','taskId','pipelineVersion','audioPolicy','error','errorCode','errorStage','pollError','downloadError','cost','currency'])if(typeof source[field]==='string')safe[field]=source[field];if(Number.isFinite(source.createdAt))safe.createdAt=source.createdAt;if(Number.isInteger(source.taskPosition)&&source.taskPosition>=0)safe.taskPosition=source.taskPosition;if(source.hasFrame===true)safe.hasFrame=true;if(Number.isFinite(source.audioRepairAt))safe.audioRepairAt=source.audioRepairAt;if(source.audioLocked===true)safe.audioLocked=true;const continuity=restoreFrameMetadata(source.continuity);if(continuity)safe.continuity=continuity;if(source.submittedRequest&&typeof source.submittedRequest==='object')safe.submittedRequest=source.submittedRequest;if(source.inputManifest&&typeof source.inputManifest==='object')safe.inputManifest=source.inputManifest;if(Number.isFinite(source.audioDuration))safe.audioDuration=source.audioDuration;if(Array.isArray(source.referenceNames))safe.referenceNames=source.referenceNames.filter(v=>typeof v==='string');const previousUrl=mediaSource(j?.previous?.url,'video');jobs[i]={...safe,id:/^[-\w]{16,80}$/.test(safe.id||'')?safe.id:undefined,url:url||undefined,previous:previousUrl?{url:previousUrl,status:'completed',audioLocked:j.previous.audioLocked===true,audioPolicy:typeof j.previous.audioPolicy==='string'?j.previous.audioPolicy:undefined,revision:typeof j.previous.revision==='string'?j.previous.revision:'previous',aspect:typeof j.previous.aspect==='string'?j.previous.aspect:aspect}:undefined,status:safe.status||(url?'completed':'failed'),revision:safe.revision??drafts[i].revision,aspect:safe.aspect??aspect,audioKey:safe.audioKey??null};}
  });
  // Imported files never restore submission queues. Existing task IDs can only be queried.
  return {drafts,jobs,aspect,queue:[],paused:false};
@@ -63,7 +65,7 @@ export function parseProjectFile(input){
 }
 export function snapshotProject(data,{images={},voice,video}){
  const {_localId,...root}=data;const p=data.project;let index=0;
- const result={...root,project:{...p,characters:p.characters.map((c,i)=>images[i]?{...c,generated_assets:{...c.generated_assets,image:{data_url:images[i]}}}:c),storyboard:p.storyboard.map(segment=>({...segment,mvinfo:segment.mvinfo.map(s=>{
+ const result={...root,project:{...p,characters:p.characters.map((c,i)=>images[i]?{...c,generated_assets:{...c.generated_assets,image:typeof images[i]==='string'?{data_url:images[i]}:images[i]}}:c),storyboard:p.storyboard.map(segment=>({...segment,mvinfo:segment.mvinfo.map(s=>{
   const i=index++,text=voice?.texts[i],clip=voice?.clips[i],draft=video?.drafts[i],job=video?.jobs[i];
   const assets={...s.generated_assets};
   if(draft){assets.previous_frame=draft.previousFrame?restorePreviousFrame(draft.previousFrame):null;}

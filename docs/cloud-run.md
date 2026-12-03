@@ -8,9 +8,11 @@ Cloud Run service `ai-director`, Tokyo (`asia-northeast1`), uses request-based b
 
 Cloud Tasks queue `ai-director` invokes the authenticated internal worker. Long-running work stays inside a live worker HTTP request; nothing relies on CPU after returning an HTTP response. The browser can close after submission. Script tasks run generation and validation. Video tasks check the upstream provider every 30 seconds, up to 240 checks, then download the result, mux original narration and save the MP4. The source video and narration remain available for repair.
 
+Storyboard animation batches upload and persist all shot inputs before the app confirms background execution. Each Cloud Tasks delivery advances the batch by one step, using a Storage generation precondition to claim the step and preserve concurrent pause, resume, and stop actions. FFmpeg captures continuity frames inside the worker. Users can check per-shot progress and preview or download completed clips from **Task list**. Pause and stop prevent further submissions while the worker retrieves any result already requested from ai&.
+
 Script workers claim the job with a Storage generation precondition before calling a paid model. An interrupted, ambiguous model call is marked failed instead of silently resubmitting. Video submission similarly creates a persistent request-ID record before uploading or calling the provider. Retrying that same request ID returns the existing record. Download and mux retries never regenerate the upstream video.
 
-Do not raise maximum instances without reviewing cross-instance leases, project update conflicts and FFmpeg concurrency. For videos beyond the automatic polling window, opening the project can query the existing job ID again. If submission is ambiguous, check the ai& console before creating another paid request.
+Do not raise maximum instances without reviewing cross-instance leases, project update conflicts and FFmpeg concurrency. For storyboard animation jobs beyond the automatic polling window, use **Resume checking** on the task list. If submission is ambiguous, check the ai& console before creating another paid request.
 
 ## Storage and identity
 
@@ -22,8 +24,13 @@ ai-director/users/<base64url(firebase uid)>/
   projects/<project-id>.summary.json
   images/<project-id>/<character-id>.image
   images/<project-id>/<character-id>.image.json
+  previews/<project-id>/<character-id>.<generation>.v1.jpg
+  project-media/<project-id>/<digest>
   scripts/<job-id>.json
   scripts/<job-id>.claim.json
+  animation-tasks/<batch-id>.json
+  animation-inputs/<batch-id>/<shot-position>.json
+  animation-inputs/<batch-id>/<shot-position>.frame.json
   audio/<hash>.mp3
   videos/<request-id>.json
   videos/<request-id>.provider.mp4
@@ -73,4 +80,4 @@ npm run build
 
 Tests cover unsigned requests, CSRF, revoked sessions, cross-user access, persistent images and projects, loss of all local video files, OIDC task identity, worker deduplication and prior media behavior.
 
-Cloud video requests accept at most 24 MiB total JSON, below Cloud Run's request limit. Each character image accepts at most 10 MiB. Project saves upload images separately and retain authenticated audio/video URLs, plus portable embedded narration when supplied by imported files. The current UI supports existing email/password users; Google login is available only if explicitly enabled in both Firebase and runtime configuration.
+Cloud video requests accept at most 24 MiB total JSON, below Cloud Run's request limit. Each character image accepts at most 10 MiB. Opening a project returns text and authenticated media references. Visible character cards request thumbnails, and audio and video are loaded for playback on demand. The animation worker resolves the original cloud assets without routing them through the browser. Explicit JSON export embeds the original images and narration for portability. Older embedded project assets are copied to separate Storage objects on the next project save. The current UI supports existing email/password users; Google login is available only if explicitly enabled in both Firebase and runtime configuration.

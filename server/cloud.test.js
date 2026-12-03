@@ -5,6 +5,8 @@ import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {createCloudStore} from './cloud-store.js';
 import {saveProject,loadProject} from './projects.js';
+import {resolveProjectAsset} from './project-media.js';
+import {mediaTool} from './media-tools.js';
 import {createVideoService} from './videos.js';
 import {createApp} from './app.js';
 import {fakeBucket} from './test-support/fake-bucket.js';
@@ -14,7 +16,7 @@ test('Storage project and character images survive reload and are isolated by Fi
  const bucket=fakeBucket(),alice=createCloudStore(bucket,'alice'),bob=createCloudStore(bucket,'bob'),id='project-test-123456';
  const data=structuredClone(fixture);data.project.characters[0].generated_assets={image:{data_url:image}};
  await saveProject(alice,data,id);const raw=await alice.read(`projects/${id}.json`);assert.ok(raw.project.characters[0].generated_assets.image.storage_path.startsWith(alice.prefix));assert.equal(raw.project.characters[0].generated_assets.image.data_url,undefined);
- const loaded=await loadProject(createCloudStore(bucket,'alice'),id);assert.equal(loaded.project.characters[0].generated_assets.image.data_url,image);assert.equal(await loadProject(bob,id),null);
+ const loaded=await loadProject(createCloudStore(bucket,'alice'),id);const asset=loaded.project.characters[0].generated_assets.image;assert.equal(asset.data_url,undefined);assert.match(asset.previewUrl,/preview=1$/);assert.equal(await resolveProjectAsset(alice,id,asset.url,'image'),image);assert.equal(await loadProject(bob,id),null);
  assert.deepEqual(await bob.list('projects/'),[]);await assert.rejects(alice.read('../other'),/Invalid object path/);
 });
 test('Cloud video completion survives losing all local files without generating again',async()=>{
@@ -44,4 +46,55 @@ test('Firebase session APIs reject unsigned clients, CSRF, revoked sessions and 
   assert.equal((await fetch(base+'/api/projects',{headers:{Cookie:'__session=revoked'}})).status,401);
   assert.equal((await fetch(base+'/api/auth/logout',{method:'POST',headers:{Origin:'https://attacker.test',Cookie:'__session=alice'}})).status,403);
  }finally{await new Promise(r=>server.close(r));}
+});
+
+test('opening an older cloud project sends only media references, and saving preserves the original assets',async()=>{
+ const bucket=fakeBucket(),store=createCloudStore(bucket,'alice'),id='project-data-123456';
+ const data=structuredClone(fixture),audio='data:audio/mpeg;base64,'+Buffer.alloc(1024*1024,7).toString('base64');
+ const shot=data.project.storyboard[0].mvinfo[0];
+ shot.generated_assets={voice_audio:{data_url:audio,url:'/api/audio/'+'a'.repeat(64)+'.mp3'}};
+ data.director_workspace={voice:{clips:{0:{dataUrl:audio}}},video:{drafts:[{image}]}};
+ await store.write(`projects/${id}.json`,data);
+ const loaded=await loadProject(store,id),voice=loaded.director_workspace.voice.clips[0];
+ const response=JSON.stringify(loaded);
+ assert.ok(response.length<50000,`Response was ${response.length} bytes`);
+ assert.match(voice.url,/\/assets\/audio\//);
+ assert.equal(voice.dataUrl,undefined);
+ assert.equal(await resolveProjectAsset(store,id,voice.url,'audio'),audio);
+ assert.equal(await resolveProjectAsset(store,id,loaded.director_workspace.video.drafts[0].image,'image'),image);
+ await saveProject(store,loaded,id);
+ assert.ok(JSON.stringify(await store.read(`projects/${id}.json`)).length<50000);
+ assert.equal(await resolveProjectAsset(store,id,voice.url,'audio'),audio);
+ await assert.rejects(resolveProjectAsset(store,'different-project-id',voice.url,'audio'),/参考素材无法读取/);
+});
+
+test('cloud previews are small authenticated thumbnails and project audio supports range playback',async t=>{
+ const folder=await mkdtemp(path.join(tmpdir(),'cloud-preview-'));
+ t.after(()=>rm(folder,{recursive:true,force:true}));
+ const file=path.join(folder,'original.png');
+ try{await mediaTool('ffmpeg',['-version']);}catch{t.skip('FFmpeg not installed');return;}
+ await mediaTool('ffmpeg',['-v','error','-f','lavfi','-i','testsrc=size=1600x1200:rate=1','-vf','noise=alls=30:allf=u','-frames:v','1',file]);
+ const bytes=await readFile(file),bucket=fakeBucket(),store=createCloudStore(bucket,'alice'),id='preview-project-123456';
+ const data=structuredClone(fixture);
+ data.project.characters[0].generated_assets={image:{data_url:`data:image/png;base64,${bytes.toString('base64')}`}};
+ data.project.storyboard[0].mvinfo[0].generated_assets={voice_audio:{data_url:'data:audio/mpeg;base64,YWJjZGVm'}};
+ await saveProject(store,data,id);
+ const auth={verifySessionCookie:async uid=>({uid})};
+ const app=createApp(undefined,{cloud:true,firebase:{bucket,auth},webConfig:{}}),server=app.listen(0,'127.0.0.1');
+ await new Promise((resolve,reject)=>{server.once('listening',resolve);server.once('error',reject);});
+ t.after(()=>new Promise(resolve=>server.close(resolve)));
+ const base=`http://127.0.0.1:${server.address().port}`,headers={Cookie:'__session=alice'};
+ const project=await(await fetch(`${base}/api/projects/${id}`,{headers})).json();
+ const image=project.project.characters[0].generated_assets.image;
+ const preview=await fetch(base+image.previewUrl,{headers});
+ assert.equal(preview.status,200);
+ assert.match(preview.headers.get('content-type'),/^image\/jpeg/);
+ assert.ok((await preview.arrayBuffer()).byteLength<bytes.length/3);
+ assert.equal((await fetch(base+image.previewUrl,{headers:{Cookie:'__session=bob'}})).status,404);
+ assert.equal((await fetch(base+image.url,{headers})).headers.get('content-type'),'image/png');
+ const voice=project.director_workspace.voice.clips[0].url;
+ const audio=await fetch(base+voice,{headers:{...headers,Range:'bytes=2-4'}});
+ assert.equal(audio.status,206);
+ assert.equal(audio.headers.get('content-range'),'bytes 2-4/6');
+ assert.equal(await audio.text(),'cde');
 });

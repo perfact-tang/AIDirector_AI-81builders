@@ -6,6 +6,7 @@ import path from 'node:path';
 import {fitVoice,validTarget,VOICE_TIMING_VERSION} from './voice-timing.js';
 import {decodedAudioDuration} from './media-tools.js';
 import {fileURLToPath} from 'node:url';
+import {fingerprint} from '../src/video-references.js';
 const root=fileURLToPath(new URL('../',import.meta.url));
 const directory=path.join(root,'.local/audio');
 export const VOICES=[
@@ -68,7 +69,7 @@ export function ttsRouter(generate=synthesize,{store}={}){
   if(active>=2)return res.status(429).json({error:'配音任务繁忙，请稍后重试。'});
   active++;const controller=new AbortController();
   const disconnect=()=>{if(!res.writableEnded)controller.abort();};res.on('close',disconnect);
-  try {const clip=await generate({text:req.body.text.trim(),voice:req.body.voice,seconds:req.body.seconds??5},{signal:controller.signal});if(store){for(const url of new Set([clip.url,clip.sourceUrl].filter(Boolean)))await store.upload('audio/'+url.split('/').pop(),path.join(directory,url.split('/').pop()),'audio/mpeg');}if(!controller.signal.aborted)res.json(clip);}
+  try {const clip=await generate({text:req.body.text.trim(),voice:req.body.voice,seconds:req.body.seconds??5},{signal:controller.signal});if(store){for(const url of new Set([clip.url,clip.sourceUrl].filter(Boolean)))await store.upload('audio/'+url.split('/').pop(),path.join(directory,url.split('/').pop()),'audio/mpeg');const audio=await readFile(path.join(directory,clip.url.split('/').pop()));clip.mediaKey=fingerprint('data:audio/mpeg;base64,'+audio.toString('base64'));}if(!controller.signal.aborted)res.json(clip);}
   catch(e){if(!controller.signal.aborted&&!res.destroyed)res.status(502).json({error:e.message});}finally{res.off('close',disconnect);active--;}
  });
  router.get('/audio/:file',async(req,res,next)=>{

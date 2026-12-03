@@ -127,7 +127,7 @@ Batch video generation offers two modes:
 - **Continue generation:** keep previous results and generate missing or modified shots.
 - **Regenerate from scratch:** regenerate all eligible shots, retaining old videos until replacements succeed.
 
-Generation dialogs show per-item status. Stopping voice generation also cancels the active local worker. For video, stopping prevents further submissions; tasks already submitted to ai& cannot be canceled and may continue processing. Existing task IDs are retained for recovery.
+After the storyboard workspace uploads its animation inputs, the **Running in the background** dialog confirms that you can close the browser or leave the page. Open **Task list** from the header to see each shot's current stage, pause or resume the queue, stop waiting shots, and preview or download completed MP4s. Shots already submitted to ai& finish processing and their results are saved. The local server must be running to advance a queue. Committed queues resume when the server starts again.
 
 Video generation can incur API charges. Review the account pricing shown in the workspace. Before generating videos, accept the video service terms yourself in the ai& console if required.
 
@@ -137,11 +137,11 @@ The final MP4 uses the generated narration as its audio track. FFmpeg preserves 
 
 In a shot's storyboard settings, enable **Use the previous shot’s last frame as scene reference**. The first shot needs an uploaded image; subsequent shots can capture the immediately previous completed video's last frame automatically.
 
-The browser uses JavaScript video seeking and Canvas to create a JPEG reference. During batch generation, capture happens only when the shot reaches the front of the queue, after its predecessor has completed. Regenerating a sequence therefore uses the newly generated predecessor, rather than an old cached frame.
+The backend uses FFmpeg to create the JPEG reference once the shot reaches the front of the queue and its predecessor has completed. Regenerating a sequence uses the new preceding video from that batch.
 
-This reference replaces the manually uploaded scene image for that shot. Character images and narration are still included, and the prompt identifies the frame as a continuity reference. The extracted image, source video, and capture timestamp are saved in project JSON and recorded with the submitted media. Disable the option to return to the manual scene image.
+This reference replaces the manually uploaded scene image for that shot. Character images and narration are still included, and the prompt identifies the frame as a continuity reference. The task retains the extracted image for preview, and project JSON retains the video source and capture timestamp. Disable the option to return to the manual scene image.
 
-If the previous shot fails or its frame cannot be read, the dependent shot pauses before submission. Stop the queue, complete the preceding shot, then continue generation. A prepared submission retains the same frame and request ID on retries to avoid changing an already submitted paid task.
+If the previous shot fails or its frame cannot be read, the dependent shot is marked failed before submission and the batch pauses. Resume to process the remaining shots, or stop and regenerate the unsuccessful shots. A prepared submission retains the same frame and request ID on retries.
 
 ## Saving and reopening work
 
@@ -153,6 +153,7 @@ Use **Save project JSON** to export edited dialogue, prompts, character images, 
 | Uploaded images, workspace edits, and generated audio | Browser IndexedDB |
 | Original and adjusted MP3 files | `.local/audio/` |
 | Video task records, source videos, and final MP4 files | `.local/videos/` |
+| Storyboard animation batches and their inputs | `.local/animation/` |
 | Installed Skill copy | `.local/skills/direct-h3-storyboards/` |
 
 In local-only mode, project JSON can carry saved character images and voiceovers. Videos remain separate local files: download the video ZIP and retain `.local/videos/` when moving to another computer. Clearing browser data removes browser-local drafts and workspace records.

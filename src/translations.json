@@ -2422,5 +2422,165 @@
   "正在保存 MV 项目…": {
     "en": "Saving MV project…",
     "ja": "MV プロジェクトを保存中…"
+  },
+  "任务清单": {
+    "en": "Task list",
+    "ja": "タスク一覧"
+  },
+  "后台正在运行": {
+    "en": "Running in the background",
+    "ja": "バックグラウンドで実行中"
+  },
+  "已暂停": {
+    "en": "Paused",
+    "ja": "一時停止中"
+  },
+  "已终止": {
+    "en": "Stopped",
+    "ja": "停止済み"
+  },
+  "处理结束，部分镜头未完成": {
+    "en": "Finished with incomplete shots",
+    "ja": "一部のカットが未完了"
+  },
+  "已提交给 ai& 的镜头会继续处理，完成后会保留结果。": {
+    "en": "Shots already submitted to ai& will finish processing and their results will be saved.",
+    "ja": "ai& に送信済みのカットは処理を続け、完了後に結果を保存します。"
+  },
+  "返回导演台": {
+    "en": "Back to Director’s Desk",
+    "ja": "ディレクターデスクに戻る"
+  },
+  "正在读取动画任务…": {
+    "en": "Loading animation tasks…",
+    "ja": "アニメーションタスクを読み込み中…"
+  },
+  "还没有动画任务。": {
+    "en": "No animation tasks yet.",
+    "ja": "アニメーションタスクはまだありません。"
+  },
+  "动画任务": {
+    "en": "Animation task",
+    "ja": "アニメーションタスク"
+  },
+  "继续查询": {
+    "en": "Resume checking",
+    "ja": "確認を再開"
+  },
+  "终止": {
+    "en": "Stop",
+    "ja": "停止"
+  },
+  "已处理 {0} / {1} 条": {
+    "en": "{0} of {1} shots processed",
+    "ja": "{1} カット中 {0} カットを処理済み"
+  },
+  "{0} 条可观看": {
+    "en": "{0} available to watch",
+    "ja": "{0} カットを視聴可能"
+  },
+  "查看动画": {
+    "en": "Watch animation",
+    "ja": "アニメーションを見る"
+  },
+  "终止动画任务？": {
+    "en": "Stop this animation task?",
+    "ja": "アニメーションタスクを停止しますか？"
+  },
+  "终止后会取消排队中的镜头。": {
+    "en": "Stopping removes the shots still waiting to be submitted.",
+    "ja": "停止すると、送信待ちのカットを取り消します。"
+  },
+  "动画任务提交遇到问题": {
+    "en": "There was a problem submitting the animation task",
+    "ja": "アニメーションタスクの送信中に問題が発生しました"
+  },
+  "正在上传动画素材…": {
+    "en": "Uploading animation assets…",
+    "ja": "アニメーション素材をアップロード中…"
+  },
+  "素材上传完成后，任务便可在后台运行。": {
+    "en": "After the assets finish uploading, the task can run in the background.",
+    "ja": "素材のアップロードが完了すると、タスクをバックグラウンドで実行できます。"
+  },
+  "素材上传进度": {
+    "en": "Asset upload progress",
+    "ja": "素材のアップロード進捗"
+  },
+  "关闭": {
+    "en": "Close",
+    "ja": "閉じる"
+  },
+  "重试提交": {
+    "en": "Retry submission",
+    "ja": "送信を再試行"
+  },
+  "查看任务清单": {
+    "en": "View task list",
+    "ja": "タスク一覧を見る"
+  },
+  "你可以关闭页面或离开，稍后在任务清单中查看进度和结果。": {
+    "en": "You can close this page or leave and check progress and results in the task list later.",
+    "ja": "ページを閉じたり離れたりしても、後でタスク一覧から進捗と結果を確認できます。"
+  },
+  "请保持本地服务运行。": {
+    "en": "Keep the local server running.",
+    "ja": "ローカルサーバーは起動したままにしてください。"
+  },
+  "继续旧版队列": {
+    "en": "Resume previous queue",
+    "ja": "旧バージョンのキューを再開"
+  },
+  "仅为配音与所需人物图片齐全的镜头生成。继续生成时会跳过已完成且未修改的镜头。": {
+    "en": "Only shots with narration and the required character images can be generated. Continuing skips completed shots that have not changed.",
+    "ja": "ナレーションと必要な人物画像が揃ったカットのみ生成できます。生成を続けると、変更のない完了済みカットをスキップします。"
+  },
+  "正在保存动画与配音": {
+    "en": "Saving animation and narration",
+    "ja": "アニメーションとナレーションを保存中"
+  },
+  "无法调度动画任务，请重试。": {
+    "en": "Could not schedule the animation task. Try again.",
+    "ja": "アニメーションタスクを予約できませんでした。もう一度お試しください。"
+  },
+  "上一镜头尚未生成成功。请先生成上一镜头，再重新提交当前镜头。": {
+    "en": "Generate the previous shot before resubmitting this one.",
+    "ja": "前のカットを生成してから、このカットを再送信してください。"
+  },
+  "自动查询已暂停，请继续查询以获取结果。": {
+    "en": "Automatic checking is paused. Resume checking to retrieve the result.",
+    "ja": "自動確認は一時停止中です。結果を取得するには確認を再開してください。"
+  },
+  "动画任务参数无效。": {
+    "en": "Invalid animation task settings.",
+    "ja": "アニメーションタスクの設定が無効です。"
+  },
+  "动画镜头参数无效。": {
+    "en": "Invalid animation shot settings.",
+    "ja": "アニメーションカットの設定が無効です。"
+  },
+  "素材尚未上传完成。": {
+    "en": "Asset uploads are incomplete.",
+    "ja": "素材のアップロードが完了していません。"
+  },
+  "ai& 内容审核未通过": {
+    "en": "Rejected by ai& content moderation",
+    "ja": "ai& のコンテンツ審査で拒否"
+  },
+  "ai& 内容审核服务暂不可用": {
+    "en": "ai& content moderation is temporarily unavailable",
+    "ja": "ai& のコンテンツ審査は一時的に利用できません"
+  },
+  "ai& 内容审核服务暂不可用，请稍后重试。": {
+    "en": "ai& content moderation is temporarily unavailable. Try again later.",
+    "ja": "ai& のコンテンツ審査は一時的に利用できません。後で再試行してください。"
+  },
+  "ai& 提示词翻译服务暂不可用，请稍后重试。": {
+    "en": "ai& prompt translation is temporarily unavailable. Try again later.",
+    "ja": "ai& のプロンプト翻訳は一時的に利用できません。後で再試行してください。"
+  },
+  "参考素材无法读取，请刷新项目或重新上传素材。": {
+    "en": "Could not load reference media. Reload the project or upload the assets again.",
+    "ja": "参照素材を読み込めません。プロジェクトを再読み込みするか、素材を再アップロードしてください。"
   }
 }
