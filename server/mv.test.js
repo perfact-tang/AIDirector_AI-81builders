@@ -9,6 +9,7 @@ import { briefText } from './director.js';
 import { validateAppProject } from '../src/project-contract.js';
 import { compileVideoPrompt } from '../src/compiled-video-prompt.js';
 import { parseLrc, buildMvSlices, formatVoiceLrc } from '../src/mv-lrc.js';
+import { applyMvCast, mergeMvShotPrompt } from '../src/mv-cast.js';
 import { mvRouter, extractJsonObjects } from './mv.js';
 import { mediaTool, decodedAudioDuration } from './media-tools.js';
 
@@ -59,6 +60,10 @@ test('compileVideoPrompt prevents tail-frame freeze and supports music MV audio 
   assert.match(cont, /仅作为本镜头 0\.00 秒起始衔接参考/);
   assert.match(cont, /禁止停留在上一帧静止画面/);
   assert.match(cont, /音乐 MV 的原曲切片/);
+  assert.match(cont, /故事与画面严格遵循本镜头的文字提示/);
+  const unified = compileVideoPrompt({ prompt: '室内全景推向在演唱的主角', firstPrompt: '', audioMode: 'music' });
+  assert.match(unified, /只有正在演唱的表演者对口型/);
+  assert.doesNotMatch(unified, /构图补充|按场景设计/);
 });
 
 test('voice LRC exports current dialogue on the storyboard timeline', () => {
@@ -109,6 +114,153 @@ test('extractJsonObjects parses streamed NDJSON across arbitrary chunk splits', 
   const r2 = extractJsonObjects(chunk2);
   assert.equal(r2.objects.length, 1);
   assert.equal(r2.objects[0].index, 0);
+});
+
+test('LRC keeps individual singing parts and carries a line across slice boundaries', () => {
+  const parsed = parseLrc(`
+    [ti:合唱曲]
+    [00:00.50][Verse 1][男] 男声第一句
+    [00:04.00]女声：唱到下一镜
+    [00:07.50]（Duet）两人唱
+    [00:11.00][Chorus]声部未注明
+    [00:12.50]finish
+    [Female]
+    一句没有时间戳的歌词
+  `);
+  assert.deepEqual(parsed.lines.slice(0, 4).map(({ section, singer }) => [section, singer]), [
+    ['Verse 1', 'male'], ['', 'female'], ['', 'duet'], ['Chorus', undefined],
+  ]);
+  assert.deepEqual(parsed.untimedLines, [{ singer: 'female', text: '一句没有时间戳的歌词' }]);
+  const slices = buildMvSlices({ durationSeconds: 15, pace: 5, lrcLines: parsed.lines });
+  assert.deepEqual(slices[0].lyricLines.map(({ start, end, singer }) => [start, end, singer]), [[0.5, 4, '男声'], [4, 5, '女声']]);
+  assert.deepEqual(slices[1].lyricLines.map(({ start, end, singer }) => [start, end, singer]), [[0, 2.5, '女声'], [2.5, 5, '合唱']]);
+  assert.match(slices[1].lyrics, /女声：唱到下一镜/);
+  assert.equal(slices[2].lyricLines.at(-1).singer, '');
+});
+
+test('MV streaming enforces mandatory cast and exact per-shot overrides, including missing model shots', async () => {
+  const prevKey = process.env.AIAND_API_KEY;
+  process.env.AIAND_API_KEY = 'test-key';
+  const nova = { character_id: 'CHAR-NOVA', name: 'Nova', prompt: '机能外套' };
+  const kai = { character_id: 'CHAR-KAITO', name: '海斗' };
+  let batchPrompt;
+  const mockStream = async (_url, options) => {
+    batchPrompt = JSON.parse(options.body).messages[1].content;
+    const output = [
+      { type: 'shot', index: 0, character_refs: [], image_prompt: '远处是并排的车厢。', video_prompt: '镜头沿车厢向前推进。' },
+      { type: 'shot', index: 1, character_refs: [nova.character_id], image_prompt: 'Nova站在窗边。', video_prompt: '跟随<Subject 1>转身。', use_previous_frame: true },
+      { type: 'shot', index: 2, character_refs: [nova.character_id], image_prompt: 'Nova走向闸门。', video_prompt: '<Subject 1>离开站台。', use_previous_frame: true },
+    ].map((row) => JSON.stringify(row)).join('\n');
+    return new Response(`data: ${JSON.stringify({ choices: [{ delta: { content: output } }] })}\n\ndata: [DONE]\n\n`);
+  };
+  const app = express();
+  app.use('/api/mv', mvRouter({ request: mockStream }));
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise((resolve) => server.once('listening', resolve));
+  try {
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/api/mv/script-stream`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        characters: [nova, kai],
+        requiredCharacterIds: [nova.character_id],
+        shotCastOverrides: { 1: [kai.character_id], 2: [] },
+        slices: buildMvSlices({ durationSeconds: 20, pace: 5, lrcLines: [] }),
+      }),
+    });
+    assert.equal(response.status, 200);
+    const stream = await response.text();
+    assert.match(stream, /event: done/);
+    const shots = [...stream.matchAll(/event: shot\ndata: (.+)/g)].map(([, data]) => JSON.parse(data));
+    assert.deepEqual(shots.map((shot) => shot.character_refs), [[nova.character_id], [kai.character_id], [], [nova.character_id]]);
+    assert.match(batchPrompt, /默认每镜必用的人物 ID：\["CHAR-NOVA"\]/);
+    assert.match(batchPrompt, /index=2 .*固定出镜 ID=\[\]/);
+    assert(shots.every((shot) => !('image_prompt' in shot)));
+    assert.match(shots[0].video_prompt, /出镜参考人物：Nova.*\n远处是并排的车厢。\n镜头沿车厢向前推进。/);
+    assert.match(shots[1].video_prompt, /出镜参考人物：海斗/);
+    assert.doesNotMatch(shots[1].video_prompt, /Nova|<Subject/);
+    assert.doesNotMatch(shots[2].video_prompt, /Nova|海斗|<Subject/);
+    assert.match(shots[3].video_prompt, /出镜参考人物：Nova/);
+    assert.equal(mergeMvShotPrompt(shots[0].video_prompt, '远处是并排的车厢。'), shots[0].video_prompt);
+    assert.equal(shots[1].use_previous_frame, false);
+    const recast = applyMvCast(shots[1].video_prompt, [nova], { slots: [kai], roster: [nova, kai] });
+    assert.match(recast, /出镜参考人物：Nova/);
+    assert.doesNotMatch(recast, /海斗/);
+  } finally {
+    if (prevKey === undefined) delete process.env.AIAND_API_KEY;
+    else process.env.AIAND_API_KEY = prevKey;
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('MV batches use the current brief and lyric roles without applying legacy visual presets', async () => {
+  const prevKey = process.env.AIAND_API_KEY;
+  process.env.AIAND_API_KEY = 'test-key';
+  const messages = [];
+  const app = express();
+  app.use('/api/mv', mvRouter({ request: async (_url, options) => {
+    messages.push(...JSON.parse(options.body).messages.map((message) => message.content));
+    return new Response('data: [DONE]\n\n');
+  } }));
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise((resolve) => server.once('listening', resolve));
+  const legacyFields = {
+    visualStyle: 'cyberpunk',
+    genre: 'rnb',
+    title: '午夜之城',
+    artist: '霓虹歌手',
+    story: { title: '上一版的雨夜故事' },
+    previousShot: { video_prompt: '旧分镜的雨水路面' },
+    characters: [{ character_id: 'CHAR-NOVA', name: '夜行艺人', role: '夜行角色设定', prompt: '暴雨中穿过街巷' }],
+    slices: Array.from({ length: 21 }, (_, index) => ({ index, shotId: '旧镜头名', timestamp: '午夜时间戳', section: '深夜段落', lyrics: '雨滴砸在玻璃上' })),
+  };
+  const unrelated = /雨夜|午夜|霓虹|夜行|暴雨|旧镜头名|旧分镜|深夜段落|雨滴|cyberpunk|rnb/;
+  async function generate(inspiration, slices = legacyFields.slices, lrcText) {
+    messages.length = 0;
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/api/mv/script-stream`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...legacyFields, inspiration, slices, lrcText }),
+    });
+    assert.equal(response.status, 200);
+    return response.text();
+  }
+
+  try {
+    const sunny = await generate('正午的白色海岸', legacyFields.slices, '[ti:午夜歌名]\n[00:00.00][男]男声第一句\n[00:02.50][女]女声回应\n[01:41.00][合唱]结尾同唱\n合唱：无时间戳的合唱词');
+    assert.equal(messages.length, 4);
+    assert.doesNotMatch(messages.join('\n'), unrelated);
+    for (const prompt of [messages[1], messages[3]]) assert.match(prompt, /正午的白色海岸/);
+    assert.match(messages[1], /MV-001 \| 00:00 - 00:05/);
+    assert.match(messages[3], /MV-021 \| 01:40 - 01:45/);
+    assert.match(messages[1], /全曲歌词与标注.*结尾同唱/);
+    assert.match(messages[1], /index=0 .*"text":"男声第一句","singer":"男声".*"text":"女声回应","singer":"女声"/);
+    assert.match(messages[3], /index=20 .*"text":"结尾同唱","singer":"合唱"/);
+    assert.match(messages[3], /无时间戳的歌词与标注.*无时间戳的合唱词/);
+    const shots = [...sunny.matchAll(/event: shot\ndata: (.+)/g)].map(([, data]) => JSON.parse(data));
+    assert.equal(shots.length, 21);
+    for (const shot of shots) {
+      assert.deepEqual(shot.character_refs, ['CHAR-NOVA']);
+      assert.match(shot.video_prompt, /^出镜参考人物：夜行艺人/);
+      assert.match(shot.video_prompt, /正午的白色海岸/);
+      assert.doesNotMatch(shot.video_prompt.split('\n')[1], unrelated);
+    }
+    assert.match(shots[0].video_prompt, /0\.00–2\.50 秒 男声，2\.50–5\.00 秒 女声/);
+    assert.match(shots[20].video_prompt, /1\.00–5\.00 秒 合唱/);
+
+    const neutral = await generate('   ', [{ index: 0 }]);
+    assert.match(messages[1], /留空，按中性构图与运镜规则生成/);
+    assert.doesNotMatch(messages[1], unrelated);
+    assert.match(neutral, /保持中性背景/);
+
+    await generate('夜行艺人在雨夜登台', [{ index: 0 }]);
+    assert.match(messages[1], /夜行艺人在雨夜登台/);
+    assert.match(messages[1], /"subject":"<Subject 1>","name":"夜行艺人"/);
+  } finally {
+    if (prevKey === undefined) delete process.env.AIAND_API_KEY;
+    else process.env.AIAND_API_KEY = prevKey;
+    await new Promise((resolve) => server.close(resolve));
+  }
 });
 
 test('MV router slices MP3, streams storyboard script via SSE, and merges final MV with master audio', async (t) => {
@@ -269,6 +421,13 @@ test('MV projects and cloud character library persist, edit, list, and delete cl
 
     // 3. Save an MV project, list it, reload it, then delete it
     const pid = 'mvproj_1234567890abcdef';
+    const assetRes = await fetch(`${base}/api/mv/projects/${pid}/scenes`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ image: pngDataUrl }),
+    });
+    assert.equal(assetRes.status, 200);
+    const { url: sceneImageUrl } = await assetRes.json();
     const saveRes = await fetch(base + '/api/mv/projects/' + pid, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -277,11 +436,13 @@ test('MV projects and cloud character library persist, edit, list, and delete cl
         visualStyle: 'cyberpunk',
         genre: 'electronic',
         pace: 5,
+        videoConcurrency: 3,
         lrcText: '[00:00.00]Hello neon',
         selectedCharacterIds: [character.id],
+        optionalCharacterIds: [character.id],
         story: { title: '霓虹夜航', storyline: '穿梭未来城市' },
         session: { sessionId: '11111111-1111-1111-1111-111111111111', slices: [{ index: 0, shotId: 'MV-001' }] },
-        shots: { 0: { index: 0, shot_id: 'MV-001', video_prompt: '推进雨夜街道' } },
+        shots: { 0: { index: 0, shot_id: 'MV-001', video_prompt: '推进雨夜街道', character_refs: [], cast_edited: true, scene_image_url: sceneImageUrl } },
       }),
     });
     assert.equal(saveRes.status, 200);
@@ -294,10 +455,18 @@ test('MV projects and cloud character library persist, edit, list, and delete cl
 
     const loaded = await (await fetch(base + '/api/mv/projects/' + pid)).json();
     assert.equal(loaded.story.title, '霓虹夜航');
+    assert.equal(loaded.videoConcurrency, 3);
     assert.deepEqual(loaded.selectedCharacterIds, [character.id]);
+    assert.deepEqual(loaded.optionalCharacterIds, [character.id]);
+    assert.deepEqual(loaded.shots[0].character_refs, []);
+    assert.equal(loaded.shots[0].cast_edited, true);
+    const sceneImage = await fetch(base + loaded.shots[0].scene_image_url);
+    assert.equal(sceneImage.headers.get('content-type'), 'image/png');
+    assert.equal(Buffer.from(await sceneImage.arrayBuffer()).toString('base64'), pngDataUrl.split(',')[1]);
 
     // 4. Delete both project and character
     assert.equal((await fetch(base + '/api/mv/projects/' + pid, { method: 'DELETE' })).status, 200);
+    assert.equal((await fetch(base + sceneImageUrl)).status, 404);
     assert.equal((await fetch(base + '/api/mv/characters/' + character.id, { method: 'DELETE' })).status, 200);
     assert.equal((await (await fetch(base + '/api/mv/projects')).json()).projects.length, 0);
     assert.equal((await (await fetch(base + '/api/mv/characters')).json()).characters.length, 0);

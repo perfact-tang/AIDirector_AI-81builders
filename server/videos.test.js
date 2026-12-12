@@ -128,6 +128,21 @@ test('ai& validation errors preserve the field and provider explanation',async t
  t.mock.method(globalThis,'fetch',async()=>Response.json({error:{code:'invalid_value',param:'references.audio.0',message:'Audio reference exceeds 10 seconds.'}},{status:400}));
  await assert.rejects(aiRequest('videos'),{httpStatus:400,message:'ai& 请求失败（400 / invalid_value）。 参数：references.audio.0。 Audio reference exceeds 10 seconds.'});
 });
+test('an ai& video submit rejection preserves the provider code and Retry-After for the MV queue',async t=>{
+ const oldKey=process.env.AIAND_API_KEY;
+ process.env.AIAND_API_KEY='fixture-key';
+ t.after(()=>{if(oldKey===undefined)delete process.env.AIAND_API_KEY;else process.env.AIAND_API_KEY=oldKey;});
+ t.mock.method(globalThis,'fetch',async url=>url.endsWith('/files')?json({id:'file_mock'}):Response.json({error:{code:'rate_limit_exceeded'}},{status:429,headers:{'Retry-After':'7'}}));
+ const folder=await mkdtemp(path.join(tmpdir(),'video-throttled-'));
+ try{
+  const job=await createVideoService(aiRequest,folder,options).submit(input);
+  assert.equal(job.status,'failed');
+  assert.equal(job.errorCode,'rate_limit_exceeded');
+  assert.equal(job.errorStage,'provider_submit');
+  assert.equal(job.retryAfterSeconds,7);
+  assert.equal(job.upstreamId,undefined);
+ }finally{await rm(folder,{recursive:true,force:true});}
+});
 test('uncertain submit is persisted without automatically resubmitting a paid request',async()=>{
  const folder=await mkdtemp(path.join(tmpdir(),'video-unknown-'));let posts=0;
  const request=async route=>{if(route==='files')return json({id:'file_mock'});posts++;throw new Error('fetch failed');};

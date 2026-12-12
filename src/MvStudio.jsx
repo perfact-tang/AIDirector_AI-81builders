@@ -5,9 +5,10 @@ import {
 } from 'lucide-react';
 import { useI18n } from './LanguageProvider.jsx';
 import { useAuth } from './AuthProvider.jsx';
-import { VISUAL_STYLES } from './visual-styles.js';
-import { MUSIC_GENRES, parseLrc, formatClock } from './mv-lrc.js';
+import { parseLrc, formatClock } from './mv-lrc.js';
 import { DEFAULT_MV_REFERENCES, renderPresetDataUrl } from './mv-presets.js';
+import { applyMvCast, mergeMvShotPrompt, mvShotCastIds, sameMvCast } from './mv-cast.js';
+import { MV_RENDER_CONCURRENCY, mvRenderConcurrency, runMvRenderQueue } from './mv-render-queue.js';
 import { readImage } from './character-images.js';
 import { extractLastFrame } from './video-last-frame.js';
 import { fingerprint } from './video-references.js';
@@ -29,10 +30,21 @@ const STATUS_LABELS = {
 };
 
 const ACTIVE_MV_STORAGE_KEY = 'director-mv-active-id';
+const presetReferenceId = (preset) => `CHAR-PRESET-${preset.id.toUpperCase()}`;
 
 const isTerminal = (job) =>
   ['failed', 'canceled', 'submission_unknown'].includes(job?.status) ||
   (job?.status === 'completed' && Boolean(job.url));
+const canQueueVideo = (job) => !job?.id || (job.status !== 'submission_unknown' && isTerminal(job));
+
+function mvVideoRevision(shot) {
+  return `mv-cast-${fingerprint(JSON.stringify([shot.character_refs, shot.scene_image_url || '']))}`;
+}
+
+function currentMvVideo(shot, job) {
+  if (!shot || job?.status !== 'completed' || !job.url) return false;
+  return job.revision?.startsWith('mv-cast-') ? job.revision === mvVideoRevision(shot) : !shot.cast_edited && !shot.scene_image_url;
+}
 
 function waitMs(ms, signal) {
   return new Promise((resolve, reject) => {
@@ -111,6 +123,7 @@ export default function MvStudio() {
   const [characters, setCharacters] = useState([]);
   const [charactersLoading, setCharactersLoading] = useState(false);
   const [selectedCharIds, setSelectedCharIds] = useState([]);
+  const [optionalCharIds, setOptionalCharIds] = useState([]);
   const [charModal, setCharModal] = useState(null); // null | { id?, name, prompt, image, saving, error }
   const [copiedPrompt, setCopiedPrompt] = useState(false);
 
@@ -155,8 +168,10 @@ export default function MvStudio() {
   const [videoConfig, setVideoConfig] = useState(null);
   const [videoConfigError, setVideoConfigError] = useState('');
   const [videoModel, setVideoModel] = useState('');
+  const [videoConcurrency, setVideoConcurrency] = useState(() => mvRenderConcurrency());
   const [videoConfirmation, setVideoConfirmation] = useState(null);
   const [jobs, setJobs] = useState({});
+  const [sceneUpload, setSceneUpload] = useState(null);
   const [queue, setQueue] = useState([]);
   const [videoBusy, setVideoBusy] = useState(false);
   const [videoMessage, setVideoMessage] = useState('');
@@ -173,6 +188,7 @@ export default function MvStudio() {
   shotsRef.current = shots;
   const sessionRef = useRef(session);
   sessionRef.current = session;
+  const slicedAudioRef = useRef(null);
   const saveChainRef = useRef(Promise.resolve());
 
   // --- Loaders ---
@@ -211,14 +227,21 @@ export default function MvStudio() {
     setVisualStyle(data.visualStyle || 'cyberpunk');
     setGenre(data.genre || 'pop');
     setPace(data.pace === 10 ? 10 : 5);
+    setVideoConcurrency(mvRenderConcurrency(data.videoConcurrency));
     setAspect(data.aspect || '16:9');
     setInspiration(data.inspiration || '');
     setSelectedCharIds(Array.isArray(data.selectedCharacterIds) ? data.selectedCharacterIds : []);
+    setOptionalCharIds(Array.isArray(data.optionalCharacterIds) ? data.optionalCharacterIds : []);
     setSession(data.session || null);
     sessionRef.current = data.session || null;
     setStory(data.story || null);
-    setShots(data.shots || {});
-    shotsRef.current = data.shots || {};
+    const restoredShots = Object.fromEntries(Object.entries(data.shots || {}).flatMap(([index, saved]) => {
+      if (!saved || typeof saved !== 'object') return [];
+      const { image_prompt, ...shot } = saved;
+      return [[index, { ...shot, video_prompt: mergeMvShotPrompt(shot.video_prompt, image_prompt) }]];
+    }));
+    setShots(restoredShots);
+    shotsRef.current = restoredShots;
     setJobs(data.jobs || {});
     jobsRef.current = data.jobs || {};
     setMergedUrl(data.mergedUrl || '');
@@ -242,6 +265,7 @@ export default function MvStudio() {
     setPhase(sliceCount ? 'ready' : 'idle');
     setStatusMsg(shotCount ? `已恢复 MV 项目（共 ${shotCount} 条分镜）。` : '');
     setSaveStatus('已恢复保存的 MV 项目');
+    slicedAudioRef.current = null;
   }, [reader]);
 
   const openProject = useCallback(async (id) => {
@@ -267,12 +291,14 @@ export default function MvStudio() {
     setInspiration('');
     setSession(null);
     sessionRef.current = null;
+    slicedAudioRef.current = null;
     setStory(null);
     setShots({});
     shotsRef.current = {};
     setJobs({});
     jobsRef.current = {};
     setVideoConfirmation(null);
+    setVideoConcurrency(mvRenderConcurrency());
     setQueue([]);
     setVideoBusy(false);
     setMergedUrl('');
@@ -376,9 +402,11 @@ export default function MvStudio() {
       visualStyle,
       genre,
       pace,
+      videoConcurrency,
       aspect,
       inspiration,
       selectedCharacterIds: selectedCharIds,
+      optionalCharacterIds: optionalCharIds,
       session,
       story,
       shots,
@@ -405,7 +433,7 @@ export default function MvStudio() {
     return task;
   }, [
     projectId, audioFile?.name, audioFile?.duration, lrcText, lrcFileName,
-    visualStyle, genre, pace, aspect, inspiration, selectedCharIds,
+    visualStyle, genre, pace, aspect, inspiration, selectedCharIds, optionalCharIds, videoConcurrency,
     session, story, shots, jobs, mergedUrl, cloudEnabled,
   ]);
 
@@ -422,9 +450,14 @@ export default function MvStudio() {
 
   // --- Character Library Actions ---
   function toggleCharacterSelect(id) {
+    setOptionalCharIds((prev) => prev.filter((item) => item !== id));
     setSelectedCharIds((prev) =>
-      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id].slice(-4),
+      prev.includes(id) ? prev.filter((item) => item !== id) : prev.length < 4 ? [...prev, id] : prev,
     );
+  }
+
+  function toggleRequiredCharacter(id) {
+    setOptionalCharIds((prev) => prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]);
   }
 
   function openAddCharacter() {
@@ -482,7 +515,7 @@ export default function MvStudio() {
       const saved = res.character;
       setCharacters((prev) => [saved, ...prev.filter((c) => c.id !== saved.id)]);
       if (!charModal.id) {
-        setSelectedCharIds((prev) => (prev.includes(saved.id) ? prev : [...prev, saved.id].slice(-4)));
+        setSelectedCharIds((prev) => prev.includes(saved.id) || prev.length >= 4 ? prev : [...prev, saved.id]);
       }
       setCharModal(null);
     } catch (err) {
@@ -497,6 +530,7 @@ export default function MvStudio() {
       await apiJson(`/api/mv/characters/${encodeURIComponent(charModal.id)}`, { method: 'DELETE' });
       setCharacters((prev) => prev.filter((c) => c.id !== charModal.id));
       setSelectedCharIds((prev) => prev.filter((id) => id !== charModal.id));
+      setOptionalCharIds((prev) => prev.filter((id) => id !== charModal.id));
       setCharModal(null);
     } catch (err) {
       setCharModal((m) => (m ? { ...m, saving: false, error: err.message } : m));
@@ -547,25 +581,25 @@ export default function MvStudio() {
   const parsedLrc = useMemo(() => parseLrc(lrcText), [lrcText]);
   const estimatedSlices = audioFile?.duration ? Math.max(1, Math.ceil(audioFile.duration / pace)) : 0;
 
-  // Active references sent to script & MiniMax H3
-  const activeReferences = useMemo(() => {
-    const selected = characters.filter((c) => selectedCharIds.includes(c.id) && c.image);
-    if (selected.length) {
-      return selected.slice(0, 4).map((c) => ({
-        character_id: c.id,
-        name: c.name,
-        role: c.role || 'MV 主角',
-        prompt: c.prompt || '',
-        image: c.image,
-      }));
-    }
-    // Safe fallback if user did not select any character
-    const fallback = DEFAULT_MV_REFERENCES.find((p) => p.recommendedStyles.includes(visualStyle)) || DEFAULT_MV_REFERENCES[0];
-    const fallbackImage = renderPresetDataUrl(fallback);
-    return fallbackImage
-      ? [{ character_id: `CHAR-PRESET-${fallback.id.toUpperCase()}`, name: fallback.name, role: fallback.role, prompt: fallback.prompt, image: fallbackImage }]
-      : [];
-  }, [characters, selectedCharIds, visualStyle]);
+  const libraryReferences = useMemo(() => characters.map((character) => ({
+    character_id: character.id,
+    name: character.name,
+    image: character.image,
+  })), [characters]);
+  const fallbackPreset = DEFAULT_MV_REFERENCES.find((p) => p.recommendedStyles.includes(visualStyle)) || DEFAULT_MV_REFERENCES[0];
+  const hasLegacyShot = Object.values(shots).some((shot) => !Array.isArray(shot?.character_refs));
+  const presetKey = DEFAULT_MV_REFERENCES.filter((preset) => (
+    (hasLegacyShot && preset === fallbackPreset) || Object.values(shots).some((shot) => shot?.character_refs?.includes(presetReferenceId(preset)))
+  )).map(presetReferenceId).join(' ');
+  const presetReferences = useMemo(() => DEFAULT_MV_REFERENCES.filter((preset) => presetKey.split(' ').includes(presetReferenceId(preset)))
+    .map((preset) => ({ character_id: presetReferenceId(preset), name: preset.name, image: renderPresetDataUrl(preset) })), [presetKey]);
+  const referencesById = new Map([...libraryReferences, ...presetReferences]
+    .map((person) => [person.character_id, person]));
+  const activeReferences = selectedCharIds.map((id) => referencesById.get(id)).filter((person) => person?.image);
+  // Older scripts used the order of the character library and an implicit preset.
+  const legacyReferences = libraryReferences.filter((person) => person.image && selectedCharIds.includes(person.character_id));
+  const legacyPreset = referencesById.get(presetReferenceId(fallbackPreset));
+  if (!legacyReferences.length && legacyPreset?.image) legacyReferences.push(legacyPreset);
 
   async function handleAudioUpload(e) {
     const file = e.target.files?.[0];
@@ -614,6 +648,52 @@ export default function MvStudio() {
     }));
   }
 
+  function changeShotCast(index, characterRefs) {
+    const shot = shots[index];
+    const slots = mvShotCastIds(shot, legacyReferences).map((id) => referencesById.get(id));
+    const cast = characterRefs.map((id) => referencesById.get(id)).filter(Boolean);
+    const roster = [...new Set([...activeReferences, ...slots.filter(Boolean)])];
+    updateShot(index, {
+      character_refs: characterRefs,
+      cast_edited: true,
+      video_prompt: applyMvCast(shot.video_prompt, cast, { slots, roster, limit: 6000 }),
+    });
+    setMergedUrl('');
+  }
+
+  async function uploadSceneReference(index, event) {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file || sceneUpload?.pending) return;
+    const sessionId = session?.sessionId;
+    setSceneUpload({ index, sessionId, pending: true });
+    try {
+      const image = await readImage(file);
+      const result = await apiJson(`/api/mv/projects/${encodeURIComponent(projectId)}/scenes`, {
+        method: 'POST',
+        body: JSON.stringify({ image }),
+      });
+      if (sessionRef.current?.sessionId === sessionId) {
+        updateShot(index, { scene_image_url: result.url });
+        setMergedUrl('');
+      }
+      setSceneUpload(null);
+    } catch (err) {
+      setSceneUpload({ index, sessionId, error: err.message });
+    }
+  }
+
+  function mvCastProblem(shot) {
+    const ids = mvShotCastIds(shot, legacyReferences);
+    if (ids.some((id) => !referencesById.get(id)?.image)) return '此镜头的人物参考图不可用，请重新选择参考人物。';
+    if (!ids.length && !shot.scene_image_url) return '此镜头没有可用的人物图片，请上传场景参考图。';
+    return '';
+  }
+
+  function canUseMvPreviousFrame(index, shot, previous) {
+    return Boolean(index > 0 && previous && sameMvCast(mvShotCastIds(shot, legacyReferences), mvShotCastIds(previous, legacyReferences)));
+  }
+
   function stopVideoGeneration() {
     videoAbortRef.current?.abort();
     setQueue([]);
@@ -627,9 +707,14 @@ export default function MvStudio() {
   }
 
   function requestVideoGeneration(indices) {
-    if (!canGenerateVideo || videoBusy || !indices.length) return;
+    if (!canGenerateVideo || videoBusy || sceneUpload?.pending || !indices.length || indices.some((index) => !canQueueVideo(jobsRef.current[index]))) return;
+    const blocked = indices.find((index) => mvCastProblem(shots[index]));
+    if (blocked !== undefined) {
+      setVideoMessage(`${slices[blocked].shotId} · ${t(mvCastProblem(shots[blocked]))}`);
+      return;
+    }
     const seconds = indices.reduce((total, index) => total + slices[index].duration, 0);
-    const generation = { indices, seconds, model: selectedVideoModel, sessionId: sessionRef.current?.sessionId };
+    const generation = { indices, seconds, concurrency: videoConcurrency, model: selectedVideoModel, sessionId: sessionRef.current?.sessionId };
     if (generation.model.requiresConfirmation) {
       setVideoConfirmation(generation);
       return;
@@ -638,10 +723,11 @@ export default function MvStudio() {
   }
 
   async function startVideoQueue(generation) {
-    const { indices, model, sessionId } = generation;
+    const { indices, concurrency, model, sessionId } = generation;
     const activeSession = sessionRef.current;
     const activeShots = shotsRef.current;
-    if (!activeSession?.slices?.length || activeSession.sessionId !== sessionId || videoBusy) return;
+    if (!activeSession?.slices?.length || activeSession.sessionId !== sessionId || videoBusy
+      || indices.some((index) => !canQueueVideo(jobsRef.current[index]))) return;
 
     videoAbortRef.current?.abort();
     const controller = new AbortController();
@@ -649,121 +735,127 @@ export default function MvStudio() {
     setQueue(indices);
     setVideoBusy(true);
     setMergedUrl('');
-    setVideoMessage(`已加入 ${indices.length} 个 MV 切片，依次生成 MiniMax H3 视频…`);
+    setVideoMessage(`已加入 ${indices.length} 个 MV 切片，最多同时生成 ${concurrency} 条。`);
+
+    const predecessorOf = (index) => (
+      activeShots[index]?.use_previous_frame && canUseMvPreviousFrame(index, activeShots[index], activeShots[index - 1])
+        ? index - 1 : null
+    );
+
+    function recordJob(index, job) {
+      jobsRef.current = { ...jobsRef.current, [index]: job };
+      setJobs((prev) => ({ ...prev, [index]: job }));
+    }
+
+    async function render(idx) {
+      const slice = activeSession.slices[idx];
+      const shot = activeShots[idx];
+      if (!slice || !shot) return;
+      const requestId = crypto.randomUUID();
+      const signal = controller.signal;
+      let posted = false;
+
+      try {
+        const audio = await fetchAsDataUrl(slice.audioUrl, signal);
+        const characterRefs = mvShotCastIds(shot, legacyReferences);
+        const cast = characterRefs.map((id) => referencesById.get(id));
+        const refs = cast.map(({ character_id, name, image }) => ({ character_id, name, image }));
+        let image = shot.scene_image_url ? await fetchAsDataUrl(shot.scene_image_url, signal) : undefined;
+        let continuity;
+        const predecessor = predecessorOf(idx);
+        const previousJob = jobsRef.current[predecessor];
+        if (currentMvVideo(activeShots[predecessor], previousJob)) {
+          const frame = await extractLastFrame(previousJob.url, { signal });
+          image = frame.image;
+          continuity = {
+            sourceUrl: previousJob.url,
+            sourceKey: fingerprint(previousJob.id + previousJob.url),
+            sourceIndex: predecessor,
+            frameTime: frame.frameTime,
+            sourceDuration: frame.sourceDuration,
+            width: frame.width,
+            height: frame.height,
+          };
+        }
+
+        const prompt = applyMvCast(shot.video_prompt, cast, { slots: cast, limit: 6000 });
+        const referenceKey = fingerprint(
+          JSON.stringify(['mv-h3', slice.shotId, prompt, refs.map((ref) => [ref.character_id, fingerprint(ref.image)]), continuity?.sourceKey || shot.scene_image_url]),
+        );
+        const payload = {
+          requestId,
+          model: model.id,
+          ...(model.requiresConfirmation ? { confirmedRate: model.rate } : {}),
+          shotId: slice.shotId,
+          revision: mvVideoRevision(shot),
+          audioMode: 'music',
+          prompt,
+          firstPrompt: '',
+          seconds: slice.duration,
+          aspect,
+          characters: refs,
+          characterRefs,
+          image,
+          continuity,
+          audio,
+          referenceKey,
+        };
+
+        if (signal.aborted) return;
+        recordJob(idx, { id: requestId, status: 'submitting', shotId: slice.shotId });
+        posted = true;
+        const submitRes = await fetch('/api/videos', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+          signal,
+        });
+        let job = await submitRes.json();
+        if (!submitRes.ok && submitRes.status >= 500) throw new Error(job.error || '视频提交失败。');
+        if (!submitRes.ok) job = { id: requestId, status: 'failed', error: job.error || '视频提交失败。' };
+
+        while (!signal.aborted) {
+          recordJob(idx, job);
+          if (isTerminal(job)) return job;
+          await waitMs(15000, signal);
+          const remote = await fetch(`/api/videos/${encodeURIComponent(requestId)}`, { signal })
+            .then((response) => response.ok ? response.json() : null)
+            .catch(() => null);
+          if (remote) job = remote;
+        }
+      } catch (error) {
+        if (signal.aborted) return;
+        const job = { id: requestId, status: posted ? 'submission_unknown' : 'failed', error: error.message || '生成失败' };
+        recordJob(idx, job);
+        return job;
+      }
+    }
 
     try {
-      for (let pos = 0; pos < indices.length; pos++) {
-        if (controller.signal.aborted) break;
-        const idx = indices[pos];
-        const slice = activeSession.slices[idx];
-        const shot = activeShots[idx];
-        if (!slice || !shot) continue;
-
-        const requestId = crypto.randomUUID();
-        setJobs((prev) => ({
-          ...prev,
-          [idx]: { id: requestId, status: 'submitting', shotId: slice.shotId },
-        }));
-        setVideoMessage(`正在处理 ${slice.shotId}（${pos + 1}/${indices.length}）…`);
-
-        try {
-          const audioDataUrl = await fetchAsDataUrl(slice.audioUrl, controller.signal);
-          let continuityImage;
-          let continuityMeta;
-
-          if (shot.use_previous_frame && idx > 0) {
-            const prevJob = jobsRef.current[idx - 1];
-            if (prevJob?.status === 'completed' && prevJob.url) {
-              setVideoMessage(`正在为 ${slice.shotId} 提取上一镜头尾帧…`);
-              const frame = await extractLastFrame(prevJob.url, { signal: controller.signal });
-              continuityImage = frame.image;
-              continuityMeta = {
-                sourceUrl: prevJob.url,
-                sourceKey: fingerprint(prevJob.id + prevJob.url),
-                sourceIndex: idx - 1,
-                frameTime: frame.frameTime,
-                sourceDuration: frame.sourceDuration,
-                width: frame.width,
-                height: frame.height,
-              };
-            }
-          }
-
-          const refs = activeReferences.map((r) => ({
-            character_id: r.character_id,
-            name: r.name,
-            image: r.image,
-          }));
-          const characterRefs = refs.map((r) => r.character_id);
-          const referenceKey = fingerprint(
-            JSON.stringify(['mv-h3', slice.shotId, shot.video_prompt, shot.image_prompt, characterRefs, Boolean(continuityImage)]),
-          );
-
-          const body = {
-            requestId,
-            model: model.id,
-            ...(model.requiresConfirmation ? { confirmedRate: model.rate } : {}),
-            shotId: slice.shotId,
-            revision: 'mv-auto',
-            audioMode: 'music',
-            prompt: shot.video_prompt,
-            firstPrompt: shot.image_prompt,
-            seconds: slice.duration,
-            aspect,
-            characters: refs,
-            characterRefs,
-            image: continuityImage,
-            continuity: continuityMeta,
-            audio: audioDataUrl,
-            referenceKey,
-          };
-
-          const submitRes = await fetch('/api/videos', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(body),
-            signal: controller.signal,
-          });
-          let job = await submitRes.json();
-          if (!submitRes.ok) {
-            job = { id: requestId, status: 'failed', error: job.error || '视频提交失败。' };
-          }
-
-          while (!controller.signal.aborted) {
-            setJobs((prev) => ({ ...prev, [idx]: job }));
-            if (isTerminal(job)) break;
-            await waitMs(15000, controller.signal);
-            const pollRes = await fetch(`/api/videos/${encodeURIComponent(requestId)}`, {
-              signal: controller.signal,
-            });
-            job = await pollRes.json();
-            if (!pollRes.ok) throw new Error(job.error || '无法查询视频任务状态。');
-          }
-
-          if (!controller.signal.aborted) {
-            setJobs((prev) => ({ ...prev, [idx]: job }));
-            setQueue((prev) => prev.filter((item) => item !== idx));
-            if (job.errorCode === 'video_quote_changed') {
-              setVideoMessage(job.error);
-              void loadVideoConfig();
-              return;
-            }
-          }
-        } catch (shotErr) {
-          if (controller.signal.aborted || shotErr.name === 'AbortError') break;
-          setJobs((prev) => ({
-            ...prev,
-            [idx]: { id: requestId, status: 'failed', error: shotErr.message || '生成失败' },
-          }));
-          setQueue((prev) => prev.filter((item) => item !== idx));
-        }
+      const quoteChanged = await runMvRenderQueue(indices, {
+        concurrency,
+        signal: controller.signal,
+        predecessorOf,
+        render,
+        wait: waitMs,
+        onSettled: (index) => setQueue((prev) => prev.filter((item) => item !== index)),
+        onBackoff: ({ limited, parallel }) => setVideoMessage(limited
+          ? `ai& 并发已达上限，等待空位并将本批降为 ${parallel} 条并发。`
+          : 'ai& 提交频率已达上限，稍后自动继续。'),
+      });
+      if (quoteChanged) {
+        setVideoMessage(quoteChanged.error);
+        void loadVideoConfig();
+        return;
       }
-
       if (!controller.signal.aborted) {
         setVideoMessage('MiniMax H3 批量生成流程已结束。可预览片段、重试失败项或一键合成完整 MV。');
       }
+    } catch (error) {
+      if (!controller.signal.aborted) setVideoMessage(error.message);
     } finally {
       if (videoAbortRef.current === controller) {
+        videoAbortRef.current = null;
         setVideoBusy(false);
         setQueue([]);
       }
@@ -772,11 +864,24 @@ export default function MvStudio() {
 
   async function handleStartMv(e) {
     e.preventDefault();
+    if (videoBusy) return;
     const canReuseExistingAudio = Boolean(session?.masterAudioUrl && !audioFile?.dataUrl);
     if (!audioFile?.dataUrl && !canReuseExistingAudio) {
       setError('请先上传 MP3 或 WAV 歌曲文件。');
       return;
     }
+    if (activeReferences.length !== selectedCharIds.length) {
+      setError('项目选角中有参考图不可用的人物，请重新选择。');
+      return;
+    }
+
+    const sameAudio = canReuseExistingAudio || (audioFile?.dataUrl && slicedAudioRef.current === audioFile);
+    const previousShots = sameAudio && session?.pace === pace ? shotsRef.current : {};
+    const shotCastOverrides = Object.fromEntries(Object.entries(previousShots).flatMap(([index, shot]) => {
+      if (!shot.cast_edited || !Array.isArray(shot.character_refs)) return [];
+      const ids = shot.character_refs.filter((id) => selectedCharIds.includes(id));
+      return ids.length === shot.character_refs.length ? [[index, ids]] : [];
+    }));
 
     scriptAbortRef.current?.abort();
     videoAbortRef.current?.abort();
@@ -816,6 +921,7 @@ export default function MvStudio() {
 
       setSession(sliceData);
       sessionRef.current = sliceData;
+      slicedAudioRef.current = audioFile?.dataUrl ? audioFile : null;
       setScriptProgress({ completed: 0, total: sliceData.slices.length });
       setPhase('scripting');
       setStatusMsg(`已完成 ${sliceData.slices.length} 段音频切片，正在构思故事并逐条输出 MV 脚本…`);
@@ -824,14 +930,13 @@ export default function MvStudio() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          title: sliceData.meta?.title || (audioFile?.name || 'song').replace(/\.[^.]+$/, ''),
-          artist: sliceData.meta?.artist || '',
-          genre,
-          visualStyle,
           pace,
           inspiration,
-          characters: activeReferences.map((r) => ({ name: r.name, role: r.role, prompt: r.prompt })),
-          slices: sliceData.slices,
+          lrcText,
+          characters: activeReferences.map(({ character_id, name }) => ({ character_id, name })),
+          requiredCharacterIds: selectedCharIds.filter((id) => !optionalCharIds.includes(id)),
+          shotCastOverrides,
+          slices: sliceData.slices.map(({ index }) => ({ index })),
         }),
         signal: controller.signal,
       });
@@ -866,8 +971,13 @@ export default function MvStudio() {
           if (eventName === 'story') {
             setStory(payload);
           } else if (eventName === 'shot') {
-            collectedShots[payload.index] = payload;
-            setShots((prev) => ({ ...prev, [payload.index]: payload }));
+            const shot = {
+              ...payload,
+              ...(payload.index in shotCastOverrides ? { cast_edited: true } : {}),
+              ...(previousShots[payload.index]?.scene_image_url ? { scene_image_url: previousShots[payload.index].scene_image_url } : {}),
+            };
+            collectedShots[payload.index] = shot;
+            setShots((prev) => ({ ...prev, [payload.index]: shot }));
           } else if (eventName === 'progress') {
             setStatusMsg(payload.stage || '');
             setScriptProgress({ completed: payload.completed || 0, total: payload.total || sliceData.slices.length });
@@ -879,7 +989,7 @@ export default function MvStudio() {
 
       shotsRef.current = collectedShots;
       setPhase('ready');
-      setStatusMsg(`分镜动态提示词已全部生成（共 ${Object.keys(collectedShots).length} 条镜头）。请先审阅或朗读检查，确认无误后点击「生成全部」。`);
+      setStatusMsg(`分镜提示词已全部生成（共 ${Object.keys(collectedShots).length} 条镜头）。请先审阅或朗读检查，确认无误后点击「生成全部」。`);
     } catch (err) {
       if (err.name === 'AbortError') return;
       setError(err.message || 'MV 生成流程失败。');
@@ -890,12 +1000,13 @@ export default function MvStudio() {
   const slices = session?.slices || [];
   const completedVideoEntries = slices
     .map((s) => ({ slice: s, job: jobs[s.index] }))
-    .filter(({ job }) => job?.status === 'completed' && Boolean(job.url));
+    .filter(({ slice, job }) => currentMvVideo(shots[slice.index], job));
   const pendingIndices = slices
     .map((s) => s.index)
-    .filter((i) => shots[i] && !(jobs[i]?.status === 'completed' && jobs[i]?.url));
+    .filter((i) => shots[i] && canQueueVideo(jobs[i]) && !currentMvVideo(shots[i], jobs[i]));
   const allScriptedIndices = slices.map((s) => s.index).filter((i) => Boolean(shots[i]));
-  const batchVideoIndices = pendingIndices.length ? pendingIndices : allScriptedIndices;
+  const allCurrent = allScriptedIndices.every((i) => currentMvVideo(shots[i], jobs[i]));
+  const batchVideoIndices = allCurrent ? allScriptedIndices : pendingIndices;
   const batchVideoSeconds = batchVideoIndices.reduce((total, index) => total + slices[index].duration, 0);
   const speechItems = slices
     .filter((s) => shots[s.index]?.video_prompt?.trim())
@@ -1076,7 +1187,7 @@ export default function MvStudio() {
               maxLength={4000}
               value={charModal.prompt}
               onChange={(e) => setCharModal((m) => ({ ...m, prompt: e.target.value }))}
-              placeholder={t('写下人物的外貌、服装、风格与气质描述，方便复用于生图和分镜脚本…')}
+              placeholder={t('记录人物的外貌、服装和气质，方便复制用于生图。')}
             />
 
             {charModal.error && <p className="tts-error" role="alert">{t(charModal.error)}</p>}
@@ -1187,7 +1298,7 @@ export default function MvStudio() {
                         ? `${lrcFileName} · ${parsedLrc.lines.length} ${t('行时间戳歌词')}`
                         : parsedLrc.lines.length
                           ? `${t('已识别')} ${parsedLrc.lines.length} ${t('行时间戳歌词')}${parsedLrc.meta.title ? ` · ${parsedLrc.meta.title}` : ''}`
-                          : t('支持 [00:12.34] 格式，也可留空由纯音乐节奏生成。')}
+                          : t('脚本按时间戳读取歌词，也支持标注 [男]、[女]、[合唱]。')}
                     </p>
                   </div>
                   <label className="small-button upload-button">
@@ -1199,71 +1310,19 @@ export default function MvStudio() {
                   className="mv-lrc-textarea"
                   value={lrcText}
                   onChange={(e) => setLrcText(e.target.value)}
-                  placeholder={t('[00:00.00][Intro] 深夜雨声与合成器前奏\n[00:15.20][Verse 1] 霓虹倒映在潮湿的街角...\n[00:45.00][Chorus] 我们穿过光影奔向黎明...')}
+                  placeholder={t('[00:10.00][男] 男声歌词\n[00:12.50][女] 女声歌词\n[00:15.00][合唱] 合唱歌词')}
                 />
               </div>
             </div>
           </section>
 
-          {/* 02 Style, Genre & Pace */}
+          {/* 02 Timing and aspect ratio */}
           <section className="style-section">
             <div className="section-heading">
-              <h2><span>02</span>{t('选择画风与歌曲风格')}</h2>
-              <span className="section-note">{t('决定整支 MV 的视觉质感与剪辑节奏')}</span>
-            </div>
-            <div className="style-grid" role="radiogroup" aria-label={t('MV 画风选择')}>
-              {VISUAL_STYLES.map((s) => (
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={visualStyle === s.id}
-                  className={`style-card ${s.cls} ${visualStyle === s.id ? 'selected' : ''}`}
-                  key={s.id}
-                  onClick={() => setVisualStyle(s.id)}
-                >
-                  <div className="art" aria-hidden="true">
-                    <span className="art-sun" />
-                    <span className="art-building b1" />
-                    <span className="art-building b2" />
-                    <span className="art-building b3" />
-                    <span className="art-floor" />
-                    <span className="art-person" />
-                    <span className="art-orbit" />
-                  </div>
-                  <span className="card-index">{s.en}</span>
-                  <span className="selection">{visualStyle === s.id && <Check size={14} />}</span>
-                  <div className="card-info">
-                    <div>
-                      <h3>{t(s.name)}</h3>
-                      <p>{t(s.description)}</p>
-                    </div>
-                    <span className="style-number">{s.number}</span>
-                  </div>
-                </button>
-              ))}
+              <h2><span>02</span>{t('自动切片节奏与画幅')}</h2>
             </div>
 
-            <div className="mv-subblock">
-              <div className="mv-sublabel">{t('歌曲风格')}</div>
-              <div className="mv-genre-grid" role="radiogroup" aria-label={t('歌曲风格')}>
-                {MUSIC_GENRES.map((g) => (
-                  <button
-                    key={g.id}
-                    type="button"
-                    role="radio"
-                    aria-checked={genre === g.id}
-                    className={`mv-genre-pill ${genre === g.id ? 'active' : ''}`}
-                    onClick={() => setGenre(g.id)}
-                  >
-                    <strong>{t(g.name)}</strong>
-                    <span>{g.en}</span>
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="mv-subblock">
-              <div className="mv-sublabel">{t('自动切片节奏与画幅')}</div>
+            <div>
               <div className="pace-grid" role="radiogroup" aria-label={t('切片节奏')}>
                 {[5, 10].map((p) => (
                   <button
@@ -1277,7 +1336,7 @@ export default function MvStudio() {
                     <span className="pace-icon">{p === 5 ? <Zap size={21} /> : <MoveRight size={24} />}</span>
                     <span className="pace-label">
                       <strong>{t(p === 5 ? '快节奏切片' : '慢节奏切片')}</strong>
-                      <small>{t(p === 5 ? '紧凑卡点切换，适合燃系/电子/流行' : '长镜头情绪流动，适合抒情/古风/电影感')}</small>
+                      <small>{t(p === 5 ? '更密集的分镜切换' : '更长的镜头停留')}</small>
                     </span>
                     <span className="seconds">{p}<small>{t('秒 / 镜头')}</small></span>
                     <span className="radio-dot" />
@@ -1304,7 +1363,7 @@ export default function MvStudio() {
           <section className="content-section">
             <div className="section-heading">
               <h2><span>03</span><label htmlFor="mv-inspiration">{t('MV 叙述感觉 / 灵感（可选）')}</label></h2>
-              <span className="section-note">{t('告诉 AI 你想要的剧情氛围、意象或情绪转折')}</span>
+              <span className="section-note">{t('灵感决定视觉设定，歌词指导叙事和演唱。')}</span>
             </div>
             <div className="text-wrap">
               <textarea
@@ -1312,10 +1371,10 @@ export default function MvStudio() {
                 maxLength={4000}
                 value={inspiration}
                 onChange={(e) => setInspiration(e.target.value)}
-                placeholder={t('例如：一位孤独的未来旅人在雨夜霓虹都市中寻找记忆碎片，副歌时推开天台之门，城市灯光化作金色星海……（留空则由 AI 根据歌词自动构思故事）')}
+                placeholder={t('写下你想要的故事、地点、时间、天气、画风或情绪。')}
               />
               <div className="textarea-footer">
-                <span><span className="tiny-square" /> {t('将与歌词时间轴深度融合生成逐条分镜')}</span>
+                <span><span className="tiny-square" /> {t('留空时根据歌词推进故事，画面设定保持中性。')}</span>
                 <span>{inspiration.length} / 4,000</span>
               </div>
             </div>
@@ -1326,7 +1385,7 @@ export default function MvStudio() {
             <div className="section-heading">
               <h2><span>04</span>{t('我的参考人物')}</h2>
               <div className="speech-actions">
-                <span className="section-note">{t('云端保存，点击卡片可多选（最多 4 位）')}</span>
+                <span className="section-note">{t('为本项目选择人物（最多 4 位）')}</span>
                 <button type="button" className="small-button save-image" onClick={openAddCharacter}>
                   <Plus size={13} /> {t('添加人物')}
                 </button>
@@ -1338,28 +1397,35 @@ export default function MvStudio() {
                 {characters.map((character) => {
                   const selected = selectedCharIds.includes(character.id);
                   return (
-                    <div
-                      key={character.id}
-                      role="checkbox"
-                      aria-checked={selected}
-                      tabIndex={0}
-                      className={`mv-preset-card mv-char-card ${selected ? 'selected' : ''}`}
-                      onClick={() => toggleCharacterSelect(character.id)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault();
-                          toggleCharacterSelect(character.id);
-                        }
-                      }}
-                    >
-                      {character.image && <img src={character.image} alt={character.name} />}
-                      <span className="selection">{selected && <Check size={13} />}</span>
+                    <div key={character.id} className={`mv-preset-card mv-char-card ${selected ? 'selected' : ''}`}>
+                      <button
+                        type="button"
+                        className="mv-char-select"
+                        aria-label={character.name}
+                        aria-pressed={selected}
+                        disabled={!selected && (!character.image || selectedCharIds.length >= 4)}
+                        onClick={() => toggleCharacterSelect(character.id)}
+                      >
+                        {character.image ? <img src={character.image} alt="" /> : <span>{character.name}</span>}
+                        <span className="selection" aria-hidden="true">{selected && <Check size={13} />}</span>
+                      </button>
                       <div className="mv-preset-info mv-char-card-body">
                         <div className="mv-char-card-text">
                           <strong>{character.name}</strong>
                           <small className="mv-char-prompt-snippet">
                             {character.prompt || t('暂未填写提示词，点击右下角编辑')}
                           </small>
+                          {selected && (
+                            <label className="mv-required-character">
+                              <input
+                                type="checkbox"
+                                aria-label={t(`每镜必用：${character.name}`)}
+                                checked={!optionalCharIds.includes(character.id)}
+                                onChange={() => toggleRequiredCharacter(character.id)}
+                              />
+                              {t('每镜必用')}
+                            </label>
+                          )}
                         </div>
                         <button
                           type="button"
@@ -1388,15 +1454,29 @@ export default function MvStudio() {
                 )}
               </div>
             )}
+            {selectedCharIds.length > 0 && <p className="image-hint">{t('取消「每镜必用」后，AI 会按剧情安排该人物。生成脚本后，可在每条分镜单独调整。')}</p>}
+            {selectedCharIds.some((id) => !referencesById.get(id)?.image) && !charactersLoading && (
+              <p className="tts-error">
+                {t('项目选角中有参考图不可用的人物，请重新选择。')}{' '}
+                <button
+                  type="button"
+                  className="small-button"
+                  onClick={() => {
+                    setSelectedCharIds(activeReferences.map((person) => person.character_id));
+                    setOptionalCharIds((prev) => prev.filter((id) => referencesById.get(id)?.image));
+                  }}
+                >{t('移除不可用人物')}</button>
+              </p>
+            )}
           </section>
         </fieldset>
 
         <div className="mv-auto-row">
           <span className="draft-note">
             <span />
-            {t('先逐条生成「分镜动态提示词」供审阅与朗读检查，确认后再点击「生成全部」启动 MiniMax H3')}
+            {t('先逐条生成分镜提示词，审阅后点击「生成全部」启动 MiniMax H3。')}
           </span>
-          <button className="submit" type="submit" disabled={busyInput || (!audioFile && !session?.masterAudioUrl)}>
+          <button className="submit" type="submit" disabled={busyInput || videoBusy || charactersLoading || sceneUpload?.pending || (!audioFile && !session?.masterAudioUrl)}>
             {busyInput ? <LoaderCircle className="spin" size={18} /> : <Wand2 size={18} />}
             {t(phase === 'slicing' ? '正在切片音频…' : phase === 'scripting' ? '正在逐条输出脚本…' : '自动切片并生成 MV 脚本')}
           </button>
@@ -1434,6 +1514,16 @@ export default function MvStudio() {
                   </select>
                 </label>
               )}
+              <label className="mv-video-model">
+                <span>{t('生成并发')}</span>
+                <select
+                  value={videoConcurrency}
+                  disabled={videoBusy || busyInput}
+                  onChange={(event) => setVideoConcurrency(Number(event.target.value))}
+                >
+                  {MV_RENDER_CONCURRENCY.map((count) => <option key={count} value={count}>{count}</option>)}
+                </select>
+              </label>
               {videoBusy ? (
                 <button type="button" className="small-button generation-stop" onClick={stopVideoGeneration}>
                   <Square size={13} /> {t('停止 H3 生成')}
@@ -1442,7 +1532,7 @@ export default function MvStudio() {
                 <button
                   type="button"
                   className="small-button save-image"
-                  disabled={busyInput || !allScriptedIndices.length || !canGenerateVideo}
+                  disabled={busyInput || sceneUpload?.pending || !batchVideoIndices.length || !canGenerateVideo}
                   onClick={() => requestVideoGeneration(batchVideoIndices)}
                 >
                   <Video size={14} /> {t(completedVideoEntries.length && pendingIndices.length ? '继续生成剩余 H3 视频' : '生成全部')}
@@ -1536,8 +1626,8 @@ export default function MvStudio() {
               <div className="mv-story-badge"><Film size={14} /> {t('AI 导演故事大纲')}</div>
               <p className="mv-storyline">{story.storyline}</p>
               <div className="mv-story-meta">
-                <span><strong>{t('视觉母题')}：</strong>{story.visual_theme}</span>
-                <span><strong>{t('光影色彩')}：</strong>{story.color_palette}</span>
+                {story.visual_theme && <span><strong>{t('视觉母题')}：</strong>{story.visual_theme}</span>}
+                {story.color_palette && <span><strong>{t('光影色彩')}：</strong>{story.color_palette}</span>}
               </div>
             </div>
           )}
@@ -1558,6 +1648,11 @@ export default function MvStudio() {
             {slices.map((slice) => {
               const shot = shots[slice.index];
               const job = jobs[slice.index];
+              const castIds = mvShotCastIds(shot, legacyReferences);
+              const castChoices = [...new Set([...activeReferences.map((person) => person.character_id), ...castIds])];
+              const castProblem = shot ? mvCastProblem(shot) : '';
+              const usePreviousFrame = shot && canUseMvPreviousFrame(slice.index, shot, shots[slice.index - 1]);
+              const thisSceneUpload = sceneUpload?.index === slice.index && sceneUpload.sessionId === session?.sessionId ? sceneUpload : null;
               const isQueued = queue.includes(slice.index);
               const shotSpeechKey = `mv-shot-${slice.index}`;
               const isSpeaking = speech.key === shotSpeechKey && speech.active;
@@ -1593,7 +1688,7 @@ export default function MvStudio() {
                       <button
                         type="button"
                         className="small-button"
-                        disabled={videoBusy || busyInput || !shot || !canGenerateVideo}
+                        disabled={videoBusy || busyInput || sceneUpload?.pending || !shot || !canGenerateVideo || !canQueueVideo(job) || Boolean(castProblem)}
                         onClick={() => requestVideoGeneration([slice.index])}
                       >
                         {t(job?.url ? '重新生成 H3' : '生成本段 H3')}
@@ -1612,32 +1707,66 @@ export default function MvStudio() {
                         <div className="mv-transition-note">
                           <strong>{t('转场设计')}：</strong>{shot.scene_transition}
                         </div>
+                        <fieldset className="mv-shot-cast" disabled={busyInput || videoBusy || sceneUpload?.pending}>
+                          <legend>{t('本镜头参考人物')}</legend>
+                          <div className="mv-cast-options">
+                            {castChoices.map((id) => {
+                              const person = referencesById.get(id);
+                              const selected = castIds.includes(id);
+                              return (
+                                <label key={id} className={selected ? 'selected' : ''}>
+                                  <input
+                                    type="checkbox"
+                                    checked={selected}
+                                    disabled={!selected && castIds.length >= 4}
+                                    onChange={() => changeShotCast(slice.index, selected ? castIds.filter((item) => item !== id) : [...castIds, id])}
+                                  />
+                                  {person?.image && <img src={person.image} alt="" />}
+                                  {person?.name || t('参考人物已不可用')}
+                                </label>
+                              );
+                            })}
+                            {castIds.length > 0 ? (
+                              <button type="button" className="small-button" onClick={() => changeShotCast(slice.index, [])}>
+                                {t('不使用参考人物')}
+                              </button>
+                            ) : <span>{t('本镜头不使用参考人物')}</span>}
+                          </div>
+                          {castProblem && <p className="tts-error">{t(castProblem)}</p>}
+                          {(!castIds.length || shot.scene_image_url) && (
+                            <div className="mv-scene-reference">
+                              {shot.scene_image_url && <img src={shot.scene_image_url} alt={t('场景参考')} />}
+                              <label className="small-button upload-button">
+                                <Upload size={13} /> {t(thisSceneUpload?.pending ? '正在上传场景参考图…' : shot.scene_image_url ? '更换场景参考图' : '上传场景参考图')}
+                                <input type="file" accept="image/png,image/jpeg,image/webp" onChange={(event) => uploadSceneReference(slice.index, event)} />
+                              </label>
+                              {shot.scene_image_url && (
+                                <button type="button" className="small-button" onClick={() => {
+                                  updateShot(slice.index, { scene_image_url: '' });
+                                  setMergedUrl('');
+                                }}>{t('移除场景参考图')}</button>
+                              )}
+                              {thisSceneUpload?.error && <span className="tts-error" role="alert">{t(thisSceneUpload.error)}</span>}
+                            </div>
+                          )}
+                        </fieldset>
                         <label className="voice-label" htmlFor={`mv-vp-${slice.index}`}>
-                          {t('分镜动态提示词')} <span>{shot.video_prompt.length} / 6,000</span>
+                          {t('分镜提示词')} <span>{shot.video_prompt.length} / 6,000</span>
                         </label>
                         <textarea
                           id={`mv-vp-${slice.index}`}
                           className="voice-textarea mv-prompt-area"
+                          maxLength={6000}
                           value={shot.video_prompt}
-                          disabled={videoBusy}
+                          disabled={busyInput || videoBusy}
                           onChange={(e) => updateShot(slice.index, { video_prompt: e.target.value })}
-                        />
-                        <label className="voice-label" htmlFor={`mv-ip-${slice.index}`}>
-                          {t('核心构图提示词')} <span>{shot.image_prompt.length} / 800</span>
-                        </label>
-                        <textarea
-                          id={`mv-ip-${slice.index}`}
-                          className="voice-textarea"
-                          value={shot.image_prompt}
-                          disabled={videoBusy}
-                          onChange={(e) => updateShot(slice.index, { image_prompt: e.target.value })}
                         />
                         <div className="continuity-control">
                           <label>
                             <input
                               type="checkbox"
-                              checked={shot.use_previous_frame === true}
-                              disabled={slice.index === 0 || videoBusy}
+                              checked={usePreviousFrame && shot.use_previous_frame === true}
+                              disabled={!usePreviousFrame || busyInput || videoBusy}
                               onChange={(e) => updateShot(slice.index, { use_previous_frame: e.target.checked })}
                             />
                             {t('使用上一镜头尾帧作为起始衔接参考')}
@@ -1658,6 +1787,9 @@ export default function MvStudio() {
                           )}
                         </div>
                         {job?.error && <p className="tts-error" role="alert">{t(job.error)}</p>}
+                        {job?.url && job.status === 'completed' && !currentMvVideo(shot, job) && (
+                          <p className="tts-error">{t('参考素材已修改，请重新生成本段。')}</p>
+                        )}
                         {job?.url && (
                           <div className="mv-video-actions">
                             <a className="small-button" href={job.url} download={`${slice.shotId}.mp4`}>

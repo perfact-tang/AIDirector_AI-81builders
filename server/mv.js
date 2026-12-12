@@ -5,8 +5,10 @@ import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { mediaTool, decodedAudioDuration } from './media-tools.js';
 import { MODEL } from './director.js';
-import { parseLrc, buildMvSlices, getMusicGenre } from '../src/mv-lrc.js';
-import { getVisualStyle, VISUAL_STYLE_IDS } from '../src/visual-styles.js';
+import { parseLrc, buildMvSlices, formatClock } from '../src/mv-lrc.js';
+import { VISUAL_STYLE_IDS } from '../src/visual-styles.js';
+import { applyMvCast, mergeMvShotPrompt, sameMvCast } from '../src/mv-cast.js';
+import { mvRenderConcurrency } from '../src/mv-render-queue.js';
 
 const DEFAULT_MV_DIR = fileURLToPath(new URL('../.local/mv/', import.meta.url));
 const DEFAULT_VIDEO_DIR = fileURLToPath(new URL('../.local/videos/', import.meta.url));
@@ -79,11 +81,11 @@ function decodeAudioDataUrl(value) {
   return { bytes, mime: match[1] };
 }
 
-function decodeImageDataUrl(value) {
+function decodeImageDataUrl(value, label = '人物图片') {
   const match = typeof value === 'string' && value.match(/^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=]+)$/);
-  if (!match) throw new Error('请上传有效的 PNG、JPG 或 WebP 人物图片。');
+  if (!match) throw new Error(`请上传有效的 PNG、JPG 或 WebP ${label}。`);
   const bytes = Buffer.from(match[2], 'base64');
-  if (!bytes.length || bytes.length > 10 * 1024 * 1024) throw new Error('人物图片为空或超过 10 MB 限制。');
+  if (!bytes.length || bytes.length > 10 * 1024 * 1024) throw new Error(`${label}为空或超过 10 MB 限制。`);
   return { bytes, mime: match[1] };
 }
 
@@ -91,50 +93,61 @@ const validId = (id) => typeof id === 'string' && /^[-a-zA-Z0-9_]{8,80}$/.test(i
 
 export function buildMvSystemPrompt() {
   return `你是一位顶级音乐 MV 导演与分镜设计师，精通 MiniMax H3 音乐驱动视频生成。
-你的任务是根据歌曲风格、画风、LRC 歌词时间轴、用户灵感和参考人物，构思一个完整动人的 MV 故事线，并为每一个时间切片逐条输出电影级分镜脚本。
+以本次「MV 叙述感觉 / 灵感」为视觉设定，以当前歌词的含义、情绪递进和演唱分工为叙事与表演依据。按歌词推进故事和镜头，视觉设定以灵感中的场景、画风、地点、时间与天气为准。没有指定的视觉设定保持中性。没有歌词的片段延续现有故事与情绪，通过构图、光影和运镜推进。
+切片规定镜头的顺序与时长。参考人物名单规定出镜身份，使用名单给出的 <Subject N> 指代角色。
 
 输出格式严格要求（NDJSON，每行一个完整 JSON 对象，不要 Markdown 代码块，不要多余解释，不要数组包裹）：
 1. 第一行（仅首批输出）必须是故事大纲对象：
 {"type":"story","title":"MV 标题","storyline":"100-220字完整 MV 故事脉络与情感弧光","visual_theme":"核心视觉母题与空间设计","color_palette":"统一色彩与光影基调"}
 2. 紧接着每个切片输出一行镜头对象：
-{"type":"shot","index":0,"shot_id":"MV-001","section":"段落名","mood":"情绪关键词","camera":"景别与运镜（如：低角度推进/俯拍环绕/特写拉远）","scene_transition":"文字转场方式（如：硬切新场景/光影叠化/尾帧推进）","image_prompt":"60-220字中文核心构图描述，包含景别、机位、环境道具、光影色调与主体位置","video_prompt":"100-350字中文动态分镜提示词，描述起势→中段卡点动作与运镜变化→结束画面状态，紧贴音乐节拍与歌词意境；如有参考人物，用 <Subject 1> 或角色名称引用","use_previous_frame":false}
+{"type":"shot","index":0,"shot_id":"MV-001","section":"段落名","mood":"情绪关键词","camera":"景别与运镜（如：低角度推进/俯拍环绕/特写拉远）","scene_transition":"文字转场方式（如：硬切新场景/光影叠化/尾帧推进）","character_refs":[],"video_prompt":"一段完整的中文分镜提示词，依次写清开场构图、随歌词推进的表演和运镜、结束画面。构图、光影、动作与演唱融在同一段里。","use_previous_frame":false}
 
 严格导演规则：
 - 必须严格覆盖提供的每一个切片 index，不得遗漏或合并。
-- 相邻两个镜头的 image_prompt 和 video_prompt 严禁雷同！每切一镜至少改变景别、机位角度、环境空间或主体动作中的两项。
-- 切换段落（如 Intro→Verse→Chorus）、切换地点或大幅换景别时，use_previous_frame 必须为 false，并在 scene_transition 与 video_prompt 开头写清全新场景切换。
+- character_refs 必须列出本镜头出镜的参考人物 ID；没有参考人物时输出 []。如果切片指定了固定出镜 ID，必须严格使用那组人物（包括空数组）；否则必须纳入所有默认每镜必用的人物，并按剧情选用其余候选。此规则优先于叙述灵感，包括纯音乐切片。
+- 歌词条目的 start 和 end 是本镜头内的相对秒数。男声段落由男声表演者对口型，女声段落由女声表演者对口型，合唱段落由两人共同演唱。镜头内换人时写出何时切换焦点、视线或景别，另一人可同框回应。按照灵感中的明确角色分配和本镜头人物绑定来安排。对应演唱者未出镜时使用画外演唱，其他出镜角色仅作回应；歌手未标记时不猜声部。保持原曲歌词顺序，不编写额外歌词或对白。
+- 在 video_prompt 中用参考人物的 <Subject N> 写清其位置、动作与表演。禁止把必用人物替换成路人、空镜或仅在台词中提及，也不得提及本镜头未绑定的参考人物。
+- 相邻镜头的提示词严禁雷同！每切一镜至少改变景别、机位角度、环境空间或主体动作中的两项。
+- 切换叙事段落、切换地点或大幅换景别时，use_previous_frame 必须为 false，并在 scene_transition 与 video_prompt 开头写清全新场景切换。
 - index 为 0 的首个镜头 use_previous_frame 必须为 false；连续启用 use_previous_frame: true 不超过 2 个镜头；启用时必须写出从起始尾帧立刻推进到全新动作与结束构图，绝不停留在静止画面。
-- 纯音乐/间奏切片也要设计富有张力的空镜、意象转场或氛围表演，绝不留白。
+- 动作和运镜应在镜头时长内完成，保持视觉变化。
 - 每行 JSON 必须是合法单行 JSON，字符串内禁止出现未转义换行符。`;
 }
 
-export function buildMvBatchPrompt({ title, artist, genre, visualStyle, pace, inspiration, characters, slices, story, previousShot, batchIndex, totalBatches }) {
-  const styleInfo = getVisualStyle(visualStyle);
-  const genreInfo = getMusicGenre(genre);
-  const charText = characters?.length
-    ? characters.map((c, i) => `<Subject ${i + 1}> = ${c.name}${c.prompt ? `（角色设定：${String(c.prompt).slice(0, 180)}）` : `（${c.role || 'MV 主角'}）`}`).join('；')
-    : '无固定人物，以意象与环境叙事为主';
-
+export function buildMvBatchPrompt({ pace, inspiration = '', characters = [], requiredCharacterIds = [], shotCastOverrides = {}, slices, lyricOutline, untimedLyrics, story, previousEnding, batchIndex, totalBatches }) {
+  const brief = inspiration.toLowerCase();
+  const cast = characters.map(({ character_id, name }, index) => ({
+    id: character_id,
+    subject: `<Subject ${index + 1}>`,
+    ...(brief.includes(name.toLowerCase()) ? { name } : {}),
+  }));
   const lines = [
-    `歌曲标题：${title || '未命名歌曲'}${artist ? ` · 演唱：${artist}` : ''}`,
-    `歌曲风格：${genreInfo.name}（节奏与镜头参考：${genreInfo.cue}）`,
-    `视觉画风：${styleInfo ? `${styleInfo.promptLabel}（${styleInfo.guidance}）` : visualStyle}`,
+    inspiration ? `本次 MV 叙述感觉 / 灵感：\n${inspiration}` : '本次 MV 叙述感觉 / 灵感：留空，按中性构图与运镜规则生成。',
     `切片节奏：固定 ${pace} 秒 / 镜头`,
-    `参考人物：${charText}`,
-    inspiration?.trim() ? `用户 MV 叙述感觉与灵感：${inspiration.trim()}` : '用户未提供额外灵感，请结合歌词与曲风自由发挥一个有电影感的故事。',
+    `可绑定的参考人物：${JSON.stringify(cast)}`,
+    `默认每镜必用的人物 ID：${JSON.stringify(requiredCharacterIds)}`,
   ];
 
+  if (!batchIndex && totalBatches > 1 && lyricOutline?.length) {
+    lines.push(`全曲歌词与标注（用于故事大纲，time 为全曲秒数，singer 为 male、female 或 duet）：${JSON.stringify(lyricOutline)}`);
+  }
+  if (untimedLyrics?.length) {
+    lines.push(`无时间戳的歌词与标注（按原顺序编排，声部 male、female、duet 分别为男声、女声、合唱，保留分工，避免声称准确的歌词起止时间）：${JSON.stringify(untimedLyrics)}`);
+  }
+
   if (batchIndex > 0 && story) {
-    lines.push('已确立的 MV 故事大纲（本批无需重复输出 story 行，直接从本批第一个 shot 开始输出）：');
+    lines.push('本次请求前一批的故事大纲，仅用于镜头连贯，以上方灵感为准。本批直接输出 shot 行：');
     lines.push(`标题：${story.title}｜故事线：${story.storyline}｜视觉母题：${story.visual_theme}｜色彩：${story.color_palette}`);
   }
-  if (previousShot) {
-    lines.push(`上一批最后一个镜头（${previousShot.shot_id}）结尾状态：${previousShot.video_prompt.slice(-160)}`);
+  if (previousEnding) {
+    lines.push(`本次请求上一批结尾状态：${previousEnding}`);
   }
 
   lines.push(`\n以下是第 ${batchIndex + 1}/${totalBatches} 批切片时间轴（共 ${slices.length} 条），请严格按 index 逐条输出 NDJSON：`);
   for (const s of slices) {
-    lines.push(`index=${s.index} | shot_id=${s.shotId} | ${s.timestamp} | 段落=${s.section} | 歌词=${s.lyrics}`);
+    const override = shotCastOverrides[s.index];
+    const lyrics = s.lyricLines?.length ? ` | 本镜头歌词=${JSON.stringify(s.lyricLines)}` : '';
+    lines.push(`index=${s.index} | shot_id=${s.shotId} | ${s.timestamp}${override ? ` | 固定出镜 ID=${JSON.stringify(override)}` : ''}${lyrics}`);
   }
   return lines.join('\n');
 }
@@ -176,20 +189,32 @@ export function extractJsonObjects(buffer) {
   };
 }
 
-function normalizeShot(raw, slice, prevShot) {
+function normalizeShot(raw, slice, prevShot, { characters, requiredCharacterIds, shotCastOverrides, inspiration }) {
   const index = slice.index;
-  const usePreviousFrame = index > 0 && raw?.use_previous_frame === true && !(prevShot?.use_previous_frame && prevShot?._streak >= 2);
-  const imagePrompt = String(raw?.image_prompt || `${slice.section} 场景，${slice.lyrics} 对应的电影感核心构图，光影层次分明。`).trim().slice(0, 800);
-  const videoPrompt = String(raw?.video_prompt || `【镜头切换】紧贴 ${slice.timestamp} 音乐节拍，画面从开场构图迅速推进，呈现「${slice.lyrics}」的情绪张力与动态运镜。`).trim().slice(0, 6000);
+  const suggested = Array.isArray(raw?.character_refs) ? raw.character_refs : [];
+  const castIds = shotCastOverrides[index] ?? [...requiredCharacterIds, ...suggested];
+  const cast = characters.filter((person) => castIds.includes(person.character_id));
+  const characterRefs = cast.map((person) => person.character_id);
+  const usePreviousFrame = raw?.use_previous_frame === true && prevShot?.index === index - 1
+    && sameMvCast(characterRefs, prevShot.character_refs) && prevShot._streak < 2;
+  const direction = inspiration ? `按照本次叙述灵感：${inspiration}` : '保持中性背景，以主体、构图和光影变化组织画面。';
+  const prompt = mergeMvShotPrompt(String(raw?.video_prompt || ''), String(raw?.image_prompt || ''))
+    || `在 ${slice.timestamp} 内，由开场构图推进至新的结束画面，动作与运镜贴合音乐节拍与歌词情绪。${direction}`;
+  const performers = slice.lyricLines.filter((line) => line.singer).map(({ start, end, singer }) => (
+    `${start.toFixed(2)}–${end.toFixed(2)} 秒 ${singer}`
+  ));
+  const videoPrompt = performers.length
+    ? mergeMvShotPrompt(prompt, `原曲演唱分工（镜头内）：${performers.join('，')}。在相应时间由指定声部的表演者演唱。`)
+    : prompt;
   return {
     index,
     shot_id: slice.shotId,
-    section: String(raw?.section || slice.section || 'Scene').trim(),
+    section: String(raw?.section || '').trim(),
     mood: String(raw?.mood || '沉浸').trim(),
     camera: String(raw?.camera || '中景推进').trim(),
     scene_transition: String(raw?.scene_transition || (usePreviousFrame ? '尾帧自然推进' : '硬切新场景')).trim(),
-    image_prompt: imagePrompt,
-    video_prompt: videoPrompt,
+    character_refs: characterRefs,
+    video_prompt: applyMvCast(videoPrompt, cast, { slots: characters, limit: 6000 }),
     use_previous_frame: usePreviousFrame,
     _streak: usePreviousFrame ? (prevShot?._streak || 0) + 1 : 0,
   };
@@ -378,9 +403,11 @@ export function mvRouter({ folder = DEFAULT_MV_DIR, videoFolder = DEFAULT_VIDEO_
         visualStyle: VISUAL_STYLE_IDS.includes(body.visualStyle) ? body.visualStyle : 'cyberpunk',
         genre: typeof body.genre === 'string' ? body.genre.slice(0, 40) : 'pop',
         pace: body.pace === 10 ? 10 : 5,
+        videoConcurrency: mvRenderConcurrency(body.videoConcurrency),
         aspect: typeof body.aspect === 'string' ? body.aspect.slice(0, 16) : '16:9',
         inspiration: typeof body.inspiration === 'string' ? body.inspiration.slice(0, 4000) : '',
         selectedCharacterIds: Array.isArray(body.selectedCharacterIds) ? body.selectedCharacterIds.filter(validId).slice(0, 4) : [],
+        optionalCharacterIds: Array.isArray(body.optionalCharacterIds) ? body.optionalCharacterIds.filter(validId).slice(0, 4) : [],
         session: body.session || null,
         story: body.story || null,
         shots: shotsObj,
@@ -409,14 +436,41 @@ export function mvRouter({ folder = DEFAULT_MV_DIR, videoFolder = DEFAULT_VIDEO_
     }
   });
 
+  router.post('/projects/:id/scenes', express.json({ limit: '16mb' }), async (req, res) => {
+    const { id } = req.params;
+    if (!validId(id)) return res.sendStatus(400);
+    try {
+      const { bytes, mime } = decodeImageDataUrl(req.body?.image, '场景参考图');
+      const filename = `${randomUUID()}.${mime.split('/')[1]}`;
+      await storeOf(req).bytes(`mv-scenes/${id}/${filename}`, bytes, mime);
+      res.json({ url: `/api/mv/projects/${id}/scenes/${filename}` });
+    } catch (e) {
+      res.status(400).json({ error: e.message || '上传场景参考图失败。' });
+    }
+  });
+
+  router.get('/projects/:id/scenes/:filename', async (req, res) => {
+    const { id, filename } = req.params;
+    const asset = /^[a-f0-9-]{36}\.(png|jpeg|webp)$/.exec(filename);
+    if (!validId(id) || !asset) return res.sendStatus(404);
+    try {
+      const bytes = await storeOf(req).buffer(`mv-scenes/${id}/${filename}`);
+      res.type(`image/${asset[1]}`).send(bytes);
+    } catch {
+      res.sendStatus(404);
+    }
+  });
+
   router.delete('/projects/:id', async (req, res) => {
     const { id } = req.params;
     if (!validId(id)) return res.sendStatus(400);
     try {
       const store = storeOf(req);
+      const scenes = await store.list(`mv-scenes/${id}/`);
       await Promise.all([
         store.remove(`mv-projects/${id}.json`),
         store.remove(`mv-projects/${id}.summary.json`),
+        ...scenes.map((key) => store.remove(key)),
       ]);
       res.json({ ok: true, id });
     } catch (e) {
@@ -521,10 +575,39 @@ export function mvRouter({ folder = DEFAULT_MV_DIR, videoFolder = DEFAULT_VIDEO_
 
   // --- Streaming MV Storyboard Generation ---
   router.post('/script-stream', express.json({ limit: '2mb' }), async (req, res) => {
-    const { title = '', artist = '', genre = 'pop', visualStyle = 'realistic-3d', pace = 5, inspiration = '', characters = [], slices = [] } = req.body ?? {};
-    if (!VISUAL_STYLE_IDS.includes(visualStyle) || ![5, 10].includes(pace) || !Array.isArray(slices) || !slices.length || slices.length > 120) {
+    const { pace = 5, inspiration: rawInspiration, lrcText, slices: submittedSlices } = req.body ?? {};
+    const indices = Array.isArray(submittedSlices) ? submittedSlices.map((slice) => slice?.index) : [];
+    if (![5, 10].includes(pace) || !indices.length || indices.length > 120
+      || indices.some((index) => !Number.isInteger(index) || index < 0 || index >= 120) || new Set(indices).size !== indices.length) {
       return res.status(400).json({ error: '请先上传音频并完成切片，再生成 MV 脚本。' });
     }
+    const duration = (Math.max(...indices) + 1) * pace;
+    const { lines: lyrics, untimedLines: untimedLyrics } = parseLrc(typeof lrcText === 'string' ? lrcText.slice(0, 60000) : '');
+    const lyricSlices = buildMvSlices({ durationSeconds: duration, pace, lrcLines: lyrics });
+    const lyricOutline = lyrics.filter(({ time, text }) => time < duration && text && !/^finish$/i.test(text));
+    const slices = indices.map((index) => ({
+      index,
+      shotId: `MV-${String(index + 1).padStart(3, '0')}`,
+      timestamp: `${formatClock(index * pace)} - ${formatClock((index + 1) * pace)}`,
+      lyricLines: lyricSlices[index].lyricLines,
+    }));
+    const inspiration = typeof rawInspiration === 'string' ? rawInspiration.trim().slice(0, 4000) : '';
+    const characters = [];
+    const suppliedCharacters = Array.isArray(req.body?.characters) ? req.body.characters.slice(0, 4) : [];
+    for (const [index, person] of suppliedCharacters.entries()) {
+      const name = typeof person?.name === 'string' ? person.name.replace(/\s+/g, ' ').trim().slice(0, 60) : '';
+      const id = validId(person?.character_id) ? person.character_id : `CHAR-SCRIPT-${index + 1}`;
+      if (!name || characters.some((character) => character.character_id === id)) continue;
+      characters.push({ character_id: id, name });
+    }
+    const rosterIds = characters.map((person) => person.character_id);
+    const required = req.body?.requiredCharacterIds;
+    const requiredCharacterIds = Array.isArray(required) ? rosterIds.filter((id) => required.includes(id)) : rosterIds;
+    const shotCastOverrides = Object.fromEntries(slices.flatMap(({ index }) => {
+      const override = req.body?.shotCastOverrides?.[index];
+      return Array.isArray(override) && override.every((id) => rosterIds.includes(id)) ? [[index, override]] : [];
+    }));
+    const direction = { characters, requiredCharacterIds, shotCastOverrides, inspiration };
 
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -548,6 +631,7 @@ export function mvRouter({ folder = DEFAULT_MV_DIR, videoFolder = DEFAULT_VIDEO_
 
       let story = null;
       let lastShot = null;
+      let previousEnding = '';
       const emitted = new Set();
 
       for (let b = 0; b < batches.length; b++) {
@@ -560,16 +644,13 @@ export function mvRouter({ folder = DEFAULT_MV_DIR, videoFolder = DEFAULT_VIDEO_
         });
 
         const prompt = buildMvBatchPrompt({
-          title,
-          artist,
-          genre,
-          visualStyle,
           pace,
-          inspiration,
-          characters,
+          ...direction,
+          lyricOutline,
+          untimedLyrics,
           slices: batch,
           story,
-          previousShot: lastShot,
+          previousEnding,
           batchIndex: b,
           totalBatches: batches.length,
         });
@@ -586,7 +667,7 @@ export function mvRouter({ folder = DEFAULT_MV_DIR, videoFolder = DEFAULT_VIDEO_
           for (const obj of objects) {
             if (obj.type === 'story' && !story) {
               story = {
-                title: String(obj.title || title || '音乐 MV').trim(),
+                title: String(obj.title || '音乐 MV').trim(),
                 storyline: String(obj.storyline || '').trim(),
                 visual_theme: String(obj.visual_theme || '').trim(),
                 color_palette: String(obj.color_palette || '').trim(),
@@ -595,9 +676,10 @@ export function mvRouter({ folder = DEFAULT_MV_DIR, videoFolder = DEFAULT_VIDEO_
             } else if (obj.type === 'shot' || Number.isInteger(obj.index)) {
               const targetSlice = batch.find((s) => s.index === Number(obj.index)) || batch.find((s) => !emitted.has(s.index));
               if (targetSlice && !emitted.has(targetSlice.index)) {
-                const clean = normalizeShot(obj, targetSlice, lastShot);
+                const clean = normalizeShot(obj, targetSlice, lastShot, direction);
                 emitted.add(targetSlice.index);
                 lastShot = clean;
+                previousEnding = typeof obj.video_prompt === 'string' ? obj.video_prompt.slice(-160) : '';
                 const { _streak, ...publicShot } = clean;
                 send('shot', publicShot);
                 send('progress', {
@@ -637,9 +719,10 @@ export function mvRouter({ folder = DEFAULT_MV_DIR, videoFolder = DEFAULT_VIDEO_
 
         for (const slice of batch) {
           if (!emitted.has(slice.index)) {
-            const fallback = normalizeShot({}, slice, lastShot);
+            const fallback = normalizeShot({}, slice, lastShot, direction);
             emitted.add(slice.index);
             lastShot = fallback;
+            previousEnding = '';
             const { _streak, ...publicShot } = fallback;
             send('shot', publicShot);
           }
@@ -648,10 +731,10 @@ export function mvRouter({ folder = DEFAULT_MV_DIR, videoFolder = DEFAULT_VIDEO_
 
       if (!story && !controller.signal.aborted) {
         story = {
-          title: title || '音乐 MV',
-          storyline: inspiration?.trim() || '围绕歌曲旋律与歌词情绪展开的电影感视觉叙事。',
-          visual_theme: getVisualStyle(visualStyle)?.name || visualStyle,
-          color_palette: '随音乐段落情绪由克制逐步推向高潮光影',
+          title: '音乐 MV',
+          storyline: inspiration || '通过构图和镜头运动组织画面。',
+          visual_theme: '',
+          color_palette: '',
         };
         send('story', story);
       }

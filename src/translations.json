@@ -1963,25 +1963,17 @@
     "en": "Parsed",
     "ja": "認識済み"
   },
-  "支持 [00:12.34] 格式，也可留空由纯音乐节奏生成。": {
-    "en": "Supports [00:12.34] format, or leave blank for instrumental pacing.",
-    "ja": "[00:12.34] 形式に対応。空欄でもインストゥルメンタルとして生成可能です。"
+  "脚本按时间戳读取歌词，也支持标注 [男]、[女]、[合唱]。": {
+    "en": "The script uses lyric timestamps and supports [Male], [Female], and [Duet] labels.",
+    "ja": "脚本にタイムスタンプ付き歌詞を反映します。[男]・[女]・[合唱]の指定に対応しています。"
+  },
+  "[00:10.00][男] 男声歌词\n[00:12.50][女] 女声歌词\n[00:15.00][合唱] 合唱歌词": {
+    "en": "[00:10.00][Male] Male vocals\n[00:12.50][Female] Female vocals\n[00:15.00][Duet] Duet lyrics",
+    "ja": "[00:10.00][男] 男声の歌詞\n[00:12.50][女] 女声の歌詞\n[00:15.00][合唱] デュエットの歌詞"
   },
   "导入 .lrc 文件": {
     "en": "Import .lrc file",
     "ja": ".lrc を読み込む"
-  },
-  "选择画风与歌曲风格": {
-    "en": "Visual Style & Music Genre",
-    "ja": "画風と楽曲ジャンルを選択"
-  },
-  "决定整支 MV 的视觉质感与剪辑节奏": {
-    "en": "Defines the visual aesthetic and editing rhythm of your MV",
-    "ja": "MV 全体のビジュアル質感と編集リズムを決定します"
-  },
-  "MV 画风选择": {
-    "en": "MV visual style",
-    "ja": "MV 画風選択"
   },
   "歌曲风格": {
     "en": "Music Genre",
@@ -2043,13 +2035,13 @@
     "en": "Slow-Paced Slices",
     "ja": "スローテンポ分割"
   },
-  "紧凑卡点切换，适合燃系/电子/流行": {
-    "en": "Tight beat cuts for upbeat, electronic, or pop tracks",
-    "ja": "ビートに合わせたテンポ良い切り替え"
+  "更密集的分镜切换": {
+    "en": "More frequent cuts",
+    "ja": "カットの切り替えが多め"
   },
-  "长镜头情绪流动，适合抒情/古风/电影感": {
-    "en": "Flowing longer takes for ballads or cinematic moods",
-    "ja": "余韻を活かす長回し演出"
+  "更长的镜头停留": {
+    "en": "Longer individual shots",
+    "ja": "1カットを長く見せる"
   },
   "MV 画幅": {
     "en": "MV Aspect Ratio",
@@ -2059,13 +2051,17 @@
     "en": "MV Mood & Story Inspiration (Optional)",
     "ja": "MV の世界観・ストーリー着想（任意）"
   },
-  "告诉 AI 你想要的剧情氛围、意象或情绪转折": {
-    "en": "Share desired story mood, visual motifs, or emotional arcs",
-    "ja": "希望する雰囲気や映像モチーフ、感情の展開を入力"
+  "灵感决定视觉设定，歌词指导叙事和演唱。": {
+    "en": "Your brief sets the visual direction. Lyrics guide the story and vocal performance.",
+    "ja": "着想から画づくりを決め、歌詞を物語や歌唱演出に反映します。"
   },
-  "将与歌词时间轴深度融合生成逐条分镜": {
-    "en": "Blends with your timestamped lyrics to craft each shot",
-    "ja": "歌詞タイムラインと融合して各カットを設計します"
+  "写下你想要的故事、地点、时间、天气、画风或情绪。": {
+    "en": "Describe the story, location, time, weather, visual style, or mood you want.",
+    "ja": "希望する物語、場所、時間帯、天気、画風や雰囲気を入力してください。"
+  },
+  "留空时根据歌词推进故事，画面设定保持中性。": {
+    "en": "Leave blank to follow the lyrics with a neutral visual setting.",
+    "ja": "空欄の場合、歌詞に沿って物語を進め、画づくりは中立的に保ちます。"
   },
   "参考人物 / 参考图（可选）": {
     "en": "Reference Characters / Images (Optional)",
@@ -2207,6 +2203,26 @@
     "en": "Queue remaining",
     "ja": "待機残り"
   },
+  "生成并发": {
+    "en": "Parallel renders",
+    "ja": "同時生成数"
+  },
+  "已加入 {0} 个 MV 切片，最多同时生成 {1} 条。": {
+    "en": "Queued {0} MV clips, with up to {1} renders at a time.",
+    "ja": "MV クリップ {0} 件を追加しました。最大 {1} 件ずつ同時に生成します。"
+  },
+  "ai& 并发已达上限，等待空位并将本批降为 {0} 条并发。": {
+    "en": "ai& is at capacity. Waiting for slots and reducing this batch to {0} parallel renders.",
+    "ja": "ai& の同時生成数が上限に達しました。空きが出るまで待機し、このバッチは同時 {0} 件に下げます。"
+  },
+  "ai& 提交频率已达上限，稍后自动继续。": {
+    "en": "ai& submission rate limit reached. The queue will resume automatically.",
+    "ja": "ai& への送信頻度が上限に達しました。しばらくすると自動で再開します。"
+  },
+  "分镜提示词已全部生成（共 {0} 条镜头）。请先审阅或朗读检查，确认无误后点击「生成全部」。": {
+    "en": "All {0} shot prompts are ready. Review or listen to them before clicking Generate All.",
+    "ja": "{0} カットのプロンプトが完成しました。内容を確認し、「すべて生成」をクリックしてください。"
+  },
   "AI 导演故事大纲": {
     "en": "AI Director Story Outline",
     "ja": "AI 監督ストーリー概要"
@@ -2275,9 +2291,9 @@
     "en": "Copy prompt",
     "ja": "プロンプトをコピー"
   },
-  "先逐条生成「分镜动态提示词」供审阅与朗读检查，确认后再点击「生成全部」启动 MiniMax H3": {
-    "en": "Generates motion storyboard prompts first for review and read-aloud, then click Generate All to run MiniMax H3.",
-    "ja": "まず「動画プロンプト」を順次生成して確認・朗読でき、確認後に「すべて生成」で MiniMax H3 を開始します。"
+  "先逐条生成分镜提示词，审阅后点击「生成全部」启动 MiniMax H3。": {
+    "en": "Review the shot prompts, then click Generate All to start MiniMax H3.",
+    "ja": "各カットのプロンプトを確認し、「すべて生成」で MiniMax H3 を開始します。"
   },
   "生成全部": {
     "en": "Generate All",
@@ -2335,9 +2351,9 @@
     "en": "Character Prompt (Image / Persona Description)",
     "ja": "キャラクタープロンプト（画像生成・設定）"
   },
-  "写下人物的外貌、服装、风格与气质描述，方便复用于生图和分镜脚本…": {
-    "en": "Describe appearance, outfit, style and vibe for reuse across images and storyboards…",
-    "ja": "外見・服装・スタイル・雰囲気を記入（画像生成や絵コンテで再利用）…"
+  "记录人物的外貌、服装和气质，方便复制用于生图。": {
+    "en": "Describe the character’s appearance, clothing, and demeanor to copy into an image generator.",
+    "ja": "画像生成にコピーできるよう、外見・服装・雰囲気を記録します。"
   },
   "我的云端 MV 项目": {
     "en": "My Cloud MV Projects",
@@ -2382,6 +2398,66 @@
   "云端保存，点击卡片可多选（最多 4 位）": {
     "en": "Saved to cloud; click cards to multi-select (up to 4)",
     "ja": "クラウド保存・カードをクリックして複数選択（最大 4 人）"
+  },
+  "为本项目选择人物（最多 4 位）": {
+    "en": "Choose up to 4 characters for this project",
+    "ja": "このプロジェクトの出演キャラクターを選択（最大4人）"
+  },
+  "每镜必用": {
+    "en": "Require in every shot",
+    "ja": "全カットに出演"
+  },
+  "每镜必用：{0}": {
+    "en": "Require {0} in every shot",
+    "ja": "{0}を全カットに出演させる"
+  },
+  "取消「每镜必用」后，AI 会按剧情安排该人物。生成脚本后，可在每条分镜单独调整。": {
+    "en": "Turn off the requirement to let AI choose which shots feature this character. After generating the script, you can change the cast for each shot.",
+    "ja": "「全カットに出演」をオフにすると、AIが物語に合わせて出演カットを決めます。脚本生成後はカットごとに変更できます。"
+  },
+  "本镜头参考人物": {
+    "en": "Reference characters in this shot",
+    "ja": "このカットの参照キャラクター"
+  },
+  "不使用参考人物": {
+    "en": "Clear reference characters",
+    "ja": "参照キャラクターをすべて外す"
+  },
+  "本镜头不使用参考人物": {
+    "en": "No reference characters selected",
+    "ja": "参照キャラクターの指定なし"
+  },
+  "参考人物已不可用": {
+    "en": "Character unavailable",
+    "ja": "キャラクターを利用できません"
+  },
+  "项目选角中有参考图不可用的人物，请重新选择。": {
+    "en": "Some selected characters have unavailable reference images. Update the project cast.",
+    "ja": "参照画像を利用できないキャラクターがいます。プロジェクトの出演者を選び直してください。"
+  },
+  "移除不可用人物": {
+    "en": "Remove unavailable characters",
+    "ja": "利用できないキャラクターを外す"
+  },
+  "此镜头的人物参考图不可用，请重新选择参考人物。": {
+    "en": "A character image is unavailable. Update the cast for this shot.",
+    "ja": "利用できない参照画像があります。このカットの出演者を選び直してください。"
+  },
+  "上传场景参考图": {
+    "en": "Upload scene reference",
+    "ja": "シーン参照画像をアップロード"
+  },
+  "正在上传场景参考图…": {
+    "en": "Uploading scene reference…",
+    "ja": "シーン参照画像をアップロード中…"
+  },
+  "移除场景参考图": {
+    "en": "Remove scene reference",
+    "ja": "シーン参照画像を外す"
+  },
+  "参考素材已修改，请重新生成本段。": {
+    "en": "References changed. Regenerate this shot.",
+    "ja": "参照素材が変わりました。このカットを再生成してください。"
   },
   "添加人物": {
     "en": "Add Character",

@@ -1,20 +1,3 @@
-export const MUSIC_GENRES = [
-  { id: 'pop', name: '流行 Pop', en: 'POP', cue: '明快节奏、情绪递进清晰、副歌镜头开阔富有记忆点' },
-  { id: 'rock', name: '摇滚 Rock', en: 'ROCK', cue: '高能鼓点切镜、强烈逆光与手持动感、副歌爆发力拉满' },
-  { id: 'electronic', name: '电子 / 赛博', en: 'ELECTRONIC', cue: '精准卡点、光影脉冲与霓虹折射、未来感空间穿梭' },
-  { id: 'guofeng', name: '古风 / 国风', en: 'GUOFENG', cue: '意境留白、衣袂烟雨飘动、山水与楼阁长镜头流转' },
-  { id: 'folk', name: '民谣 / 治愈', en: 'FOLK', cue: '温暖自然光、生活化细节特写、从容温柔的叙事节奏' },
-  { id: 'hiphop', name: '说唱 / 嘻哈', en: 'HIP-HOP', cue: '低角度仰拍、利落节奏硬切、街头光影与强烈主体气场' },
-  { id: 'rnb', name: 'R&B / 都市夜景', en: 'R&B', cue: '丝滑慢摇运镜、霓虹雨夜氛围、私密情绪近景与光影交错' },
-  { id: 'anime-rock', name: '二次元 / 燃系', en: 'ANIME ROCK', cue: '夸张透视动态、疾速追焦、高燃光效与情绪释放' },
-  { id: 'cinematic', name: '电影配乐 / 史诗', en: 'CINEMATIC', cue: '宏大航拍景别、史诗级光影层次、强烈戏剧弧光' },
-  { id: 'jazz', name: '爵士 / 复古', en: 'JAZZ', cue: '暖金胶片质感、烟雾与昏黄灯光、慵懒优雅的镜头摇移' },
-];
-
-export function getMusicGenre(id) {
-  return MUSIC_GENRES.find((g) => g.id === id) || MUSIC_GENRES[0];
-}
-
 export function formatClock(totalSeconds) {
   const safe = Math.max(0, Math.floor(totalSeconds));
   const m = String(Math.floor(safe / 60)).padStart(2, '0');
@@ -49,14 +32,31 @@ export function formatVoiceLrc(shots) {
   return lines.length ? `${lines.join('\n')}\n` : '';
 }
 
+const singerNames = { male: '男声', female: '女声', duet: '合唱' };
+const singerMarkers = new Map([
+  ['male', /^(?:男|男[声聲]|男生|男唱|男主唱|男主|男性|male(?: vocal| voice)?|man|m|男パート)$/i],
+  ['female', /^(?:女|女[声聲]|女生|女唱|女主唱|女主|女性|female(?: vocal| voice)?|woman|f|女パート)$/i],
+  ['duet', /^(?:合|合唱|[齐齊]唱|男女(?:合唱)?|男女[声聲]|男女[对對]唱|[双雙]人|duet|both(?: vocals?)?|together|コーラス)$/i],
+]);
+
+function readSinger(label) {
+  const normalized = label.normalize('NFKC').trim();
+  for (const [singer, pattern] of singerMarkers) {
+    if (pattern.test(normalized)) return singer;
+  }
+  return '';
+}
+
 export function parseLrc(rawText = '') {
   const meta = { title: '', artist: '', album: '' };
   const lines = [];
-  if (typeof rawText !== 'string' || !rawText.trim()) return { meta, lines };
+  const untimedLines = [];
+  if (typeof rawText !== 'string' || !rawText.trim()) return { meta, lines, untimedLines };
 
   const metaRegex = /^\s*\[(ti|ar|al):([^\]]*)\]\s*$/i;
   const timeTagRegex = /\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]/g;
-  const sectionRegex = /\[([^\]]+)\]/;
+  const leadingTag = /^(?:\[([^\]]+)\]|［([^］]+)］|【([^】]+)】|\(([^)]+)\)|（([^）]+)）)\s*/;
+  let activeSinger = '';
 
   for (const rawLine of rawText.replace(/\r\n?/g, '\n').split('\n')) {
     const trimmed = rawLine.trim();
@@ -83,23 +83,44 @@ export function parseLrc(rawText = '') {
       timestamps.push(minutes * 60 + seconds + frac);
     }
 
-    if (!timestamps.length) continue;
-
     let body = trimmed.replace(timeTagRegex, '').trim();
     let section = '';
-    const secMatch = body.match(sectionRegex);
-    if (secMatch && body.startsWith(secMatch[0])) {
-      section = secMatch[1].trim();
-      body = body.slice(secMatch[0].length).trim();
+    let singer = '';
+    let tag;
+    while ((tag = body.match(leadingTag))) {
+      const label = tag.slice(1).find(Boolean).trim();
+      const directRole = readSinger(label);
+      const sectionRole = label.match(/^(.+?)[：:–—-]\s*(.+)$/);
+      const part = directRole || (sectionRole && readSinger(sectionRole[2]));
+      if (part) {
+        singer = part;
+        if (!directRole) section = sectionRole[1].trim();
+      } else if (!section) {
+        section = label;
+      }
+      body = body.slice(tag[0].length).trim();
+    }
+    const prefix = body.match(/^([^:：]{1,22})\s*[:：]\s*/);
+    const prefixSinger = readSinger(prefix?.[1] || body);
+    if (prefixSinger) {
+      singer = prefixSinger;
+      body = prefix ? body.slice(prefix[0].length).trim() : '';
+    }
+    if (section) activeSinger = singer;
+    if (singer && !body) activeSinger = singer;
+    const part = singer || activeSinger;
+    if (!timestamps.length) {
+      if (body) untimedLines.push({ text: body, ...(part ? { singer: part } : {}) });
+      continue;
     }
 
     for (const time of timestamps) {
-      lines.push({ time, text: body, section });
+      lines.push({ time, text: body, section, ...(part ? { singer: part } : {}) });
     }
   }
 
   lines.sort((a, b) => a.time - b.time);
-  return { meta, lines };
+  return { meta, lines, untimedLines };
 }
 
 export function buildMvSlices({ durationSeconds, pace = 5, lrcLines = [] }) {
@@ -108,6 +129,13 @@ export function buildMvSlices({ durationSeconds, pace = 5, lrcLines = [] }) {
   const count = Math.max(1, Math.ceil(safeDuration / safePace));
   const slices = [];
   let activeSection = 'Intro';
+  const lyricTimeline = new Map();
+  let lineEnd = safeDuration;
+  for (let i = lrcLines.length - 1; i >= 0; i--) {
+    const line = lrcLines[i];
+    if (lrcLines[i + 1]?.time > line.time) lineEnd = lrcLines[i + 1].time;
+    lyricTimeline.set(line, lineEnd);
+  }
 
   for (let i = 0; i < count; i++) {
     const start = i * safePace;
@@ -121,10 +149,17 @@ export function buildMvSlices({ durationSeconds, pace = 5, lrcLines = [] }) {
       activeSection = 'Outro';
     }
 
-    const lyricText = matched
-      .map((line) => line.text)
-      .filter((text) => text && !/^finish$/i.test(text))
-      .join(' / ');
+    const lyricLines = lrcLines.flatMap((line) => {
+      const until = lyricTimeline.get(line);
+      if (!line.text || /^finish$/i.test(line.text) || line.time >= end || until <= start) return [];
+      return [{
+        start: Math.max(line.time, start) - start,
+        end: Math.min(until, end) - start,
+        text: line.text,
+        singer: singerNames[line.singer] || '',
+      }];
+    });
+    const lyricText = lyricLines.map(({ singer, text }) => singer ? `${singer}：${text}` : text).join(' / ');
 
     slices.push({
       index: i,
@@ -136,6 +171,7 @@ export function buildMvSlices({ durationSeconds, pace = 5, lrcLines = [] }) {
       section: activeSection,
       lyrics: lyricText || '[纯音乐 / 间奏]',
       hasLyrics: Boolean(lyricText),
+      lyricLines,
     });
   }
 

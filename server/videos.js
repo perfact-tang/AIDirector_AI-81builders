@@ -43,7 +43,9 @@ export async function aiRequest(route,options={}){
    if(typeof error.param==='string'&&error.param.trim())message+=` 参数：${error.param.trim().slice(0,120)}。`;
    if(typeof error.message==='string'&&error.message.trim())message+=' '+error.message.replace(/\s+/g,' ').trim().slice(0,500);
   }
-  throw Object.assign(new Error(message),{httpStatus:res.status,providerCode:typeof code==='string'?code:undefined});
+  const retryAfter=res.headers.get('retry-after');
+  const retryAfterSeconds=res.status===429&&/^\d+$/.test(retryAfter??'')?Number(retryAfter):undefined;
+  throw Object.assign(new Error(message),{httpStatus:res.status,providerCode:typeof code==='string'?code:undefined,retryAfterSeconds});
  }
  return res;
 }
@@ -161,7 +163,7 @@ export function createVideoService(request=aiRequest,folder=directory,{audioInsp
     const result=await(await request('videos',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)})).json();
     if(!/^video_[a-zA-Z0-9_-]+$/.test(result.id||''))throw new Error('未返回可用的视频任务 ID。');
     Object.assign(job,{upstreamId:result.id,status:result.status||'queued',cost:result.cost,currency:result.currency,lastPoll:0});
-   }catch(e){Object.assign(job,{status:posting&&!e.httpStatus?'submission_unknown':'failed',error:e.message,...(e.providerCode||e.code==='video_quote_changed'?{errorCode:e.providerCode||e.code,errorStage:e.providerCode?(posting?'provider_submit':'provider_upload'):'app_validation'}:{})});}
+   }catch(e){Object.assign(job,{status:posting&&!e.httpStatus?'submission_unknown':'failed',error:e.message,...(e.providerCode||e.code==='video_quote_changed'?{errorCode:e.providerCode||e.code,errorStage:e.providerCode?(posting?'provider_submit':'provider_upload'):'app_validation'}:{}),...(Number.isFinite(e.retryAfterSeconds)?{retryAfterSeconds:e.retryAfterSeconds}:{})});}
    await save(job);return job;
   })();locks.set(id,work);try{return await work;}finally{locks.delete(id);}
  }
